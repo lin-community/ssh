@@ -1,0 +1,856 @@
+//! SSH-2 AEAD transport ciphers:
+//! - `aes256-gcm@openssh.com` (RFC 5647 / OpenSSH, hardware-accelerated via `std.crypto.AesGcm`)
+//! - `chacha20-poly1305@openssh.com` (OpenSSH `PROTOCOL.chacha20poly1305`, pure constant-time ARX + 26-bit limb Poly1305)
+//!
+//! Security properties:
+//! - Zero secret-indexed lookup tables.
+//! - Constant-time tag verification (`std.crypto.ConstantTimeEq`) strictly BEFORE payload decryption.
+//! - Explicit `Zeroize()` for all cipher keys, nonces, and temporary one-time keys.
+//! - Hard per-key packet cap (`MAX_AEAD_PACKETS_PER_KEY`) to prevent nonce wraparound.
+
+import core.bits
+import core.mem
+import std.crypto
+
+const CHACHA_C0: U32 = 0x61707865u32
+const CHACHA_C1: U32 = 0x3320646eu32
+const CHACHA_C2: U32 = 0x79622d32u32
+const CHACHA_C3: U32 = 0x6b206574u32
+const POLY_MASK26: U64 = 0x03FFFFFFu64
+
+/// Negotiated SSH-2 AEAD cipher suite.
+pub enum CipherSuite {
+	None
+	Aes256Gcm
+	ChaCha20Poly1305
+}
+
+def CipherSuite: Eq {
+	pub fun Eq(self, other: CipherSuite) -> Bool {
+		self.WireName() == other.WireName()
+	}
+
+	/// Returns the RFC / OpenSSH algorithm wire name.
+	pub fun WireName(self) -> String {
+		match self {
+			.None => "none"
+			.Aes256Gcm => "aes256-gcm@openssh.com"
+			.ChaCha20Poly1305 => "chacha20-poly1305@openssh.com"
+		}
+	}
+
+	/// Required encryption key length in bytes.
+	pub fun KeyLen(self) -> I64 {
+		match self {
+			.None => 0
+			.Aes256Gcm => 32
+			.ChaCha20Poly1305 => 64
+		}
+	}
+
+	/// Required IV length in bytes.
+	pub fun IvLen(self) -> I64 {
+		match self {
+			.None => 0
+			.Aes256Gcm => 12
+			.ChaCha20Poly1305 => 0
+		}
+	}
+
+	/// Authentication tag length in bytes.
+	pub fun TagLen(self) -> I64 {
+		match self {
+			.None => 0
+			.Aes256Gcm => 16
+			.ChaCha20Poly1305 => 16
+		}
+	}
+}
+
+@Inline
+@NoGC
+fun Rotl32(x: U32, k: U32) -> U32 {
+	(x << k) | (x >> (32u32 - k))
+}
+
+@Inline
+fun ReadU32LEUnchecked(data: Slice[U8], off: I64) -> U32 {
+	// SAFETY: callers validate `0 <= off` and `data.Len() - off >= 4`.
+	fixed (data) {
+		unsafe mem.ReadUnaligned[U32]((data.AsPtr() + off) as *U32)
+	}
+}
+
+@Inline
+fun ReadU64LEUnchecked(data: Slice[U8], off: I64) -> U64 {
+	// SAFETY: callers validate `0 <= off` and `data.Len() - off >= 8`.
+	fixed (data) {
+		unsafe mem.ReadUnaligned[U64]((data.AsPtr() + off) as *U64)
+	}
+}
+
+/// Computes one 64-byte DJB/OpenSSH ChaCha20 block (64-bit LE counter + 64-bit nonce).
+@NoGC
+fun OpenSshChaCha20Block(key: Array[U32, 8], ctrLo: U32, ctrHi: U32, nonce0: U32, nonce1: U32) -> Array[U32, 16] {
+	var x0 = CHACHA_C0
+	var x1 = CHACHA_C1
+	var x2 = CHACHA_C2
+	var x3 = CHACHA_C3
+	var x4 = key[0]
+	var x5 = key[1]
+	var x6 = key[2]
+	var x7 = key[3]
+	var x8 = key[4]
+	var x9 = key[5]
+	var x10 = key[6]
+	var x11 = key[7]
+	var x12 = ctrLo
+	var x13 = ctrHi
+	var x14 = nonce0
+	var x15 = nonce1
+
+	var r: I64 = 0
+	for r < 10 {
+		// Column rounds
+		x0 += x4
+		x12 = Rotl32(x12 ^ x0, 16u32)
+		x8 += x12
+		x4 = Rotl32(x4 ^ x8, 12u32)
+		x0 += x4
+		x12 = Rotl32(x12 ^ x0, 8u32)
+		x8 += x12
+		x4 = Rotl32(x4 ^ x8, 7u32)
+
+		x1 += x5
+		x13 = Rotl32(x13 ^ x1, 16u32)
+		x9 += x13
+		x5 = Rotl32(x5 ^ x9, 12u32)
+		x1 += x5
+		x13 = Rotl32(x13 ^ x1, 8u32)
+		x9 += x13
+		x5 = Rotl32(x5 ^ x9, 7u32)
+
+		x2 += x6
+		x14 = Rotl32(x14 ^ x2, 16u32)
+		x10 += x14
+		x6 = Rotl32(x6 ^ x10, 12u32)
+		x2 += x6
+		x14 = Rotl32(x14 ^ x2, 8u32)
+		x10 += x14
+		x6 = Rotl32(x6 ^ x10, 7u32)
+
+		x3 += x7
+		x15 = Rotl32(x15 ^ x3, 16u32)
+		x11 += x15
+		x7 = Rotl32(x7 ^ x11, 12u32)
+		x3 += x7
+		x15 = Rotl32(x15 ^ x3, 8u32)
+		x11 += x15
+		x7 = Rotl32(x7 ^ x11, 7u32)
+
+		// Diagonal rounds
+		x0 += x5
+		x15 = Rotl32(x15 ^ x0, 16u32)
+		x10 += x15
+		x5 = Rotl32(x5 ^ x10, 12u32)
+		x0 += x5
+		x15 = Rotl32(x15 ^ x0, 8u32)
+		x10 += x15
+		x5 = Rotl32(x5 ^ x10, 7u32)
+
+		x1 += x6
+		x12 = Rotl32(x12 ^ x1, 16u32)
+		x11 += x12
+		x6 = Rotl32(x6 ^ x11, 12u32)
+		x1 += x6
+		x12 = Rotl32(x12 ^ x1, 8u32)
+		x11 += x12
+		x6 = Rotl32(x6 ^ x11, 7u32)
+
+		x2 += x7
+		x13 = Rotl32(x13 ^ x2, 16u32)
+		x8 += x13
+		x7 = Rotl32(x7 ^ x8, 12u32)
+		x2 += x7
+		x13 = Rotl32(x13 ^ x2, 8u32)
+		x8 += x13
+		x7 = Rotl32(x7 ^ x8, 7u32)
+
+		x3 += x4
+		x14 = Rotl32(x14 ^ x3, 16u32)
+		x9 += x14
+		x4 = Rotl32(x4 ^ x9, 12u32)
+		x3 += x4
+		x14 = Rotl32(x14 ^ x3, 8u32)
+		x9 += x14
+		x4 = Rotl32(x4 ^ x9, 7u32)
+
+		r += 1
+	}
+
+	[
+		x0 + CHACHA_C0, x1 + CHACHA_C1, x2 + CHACHA_C2, x3 + CHACHA_C3, x4 + key[0], x5 + key[1],
+		x6 + key[2], x7 + key[3], x8 + key[4], x9 + key[5], x10 + key[6], x11 + key[7], x12 + ctrLo,
+		x13 + ctrHi, x14 + nonce0, x15 + nonce1,
+	]
+}
+
+/// Converts a 64-bit SSH packet sequence number into OpenSSH DJB ChaCha20 nonce words.
+fun SeqnoToNonceWords(seqno: U64) -> Array[U32, 2] {
+	// OpenSSH encodes seqno as 8-byte big-endian, then loads as two LE U32 words.
+	let hiBe = ((seqno >> 32u64) & 0xFFFFFFFFu64) as U32
+	let loBe = (seqno & 0xFFFFFFFFu64) as U32
+	[bits.SwapBytes32(hiBe), bits.SwapBytes32(loBe)]
+}
+
+@NoGC
+unsafe fun OpenSshChaCha20XorBlocks(
+	key: Array[U32, 8],
+	nw0: U32,
+	nw1: U32,
+	startCounter: U32,
+	spBase: *U8,
+	dpBase: *U8,
+	blocks: I64,
+) {
+	var ctr = startCounter
+	var b: I64 = 0
+	var off: I64 = 0
+	for b < blocks {
+		var blk = OpenSshChaCha20Block(key, ctr, 0u32, nw0, nw1)
+		unsafe {
+			let sp = spBase + off
+			let dp = dpBase + off
+			var w: I64 = 0
+			for w < 16 {
+				let sw = mem.ReadUnaligned[U32]((sp + w * 4) as *U32)
+				mem.WriteUnaligned[U32]((dp + w * 4) as *U32, sw ^ blk[w])
+				w += 1
+			}
+		}
+		ZeroizeU32Array16(var blk)
+		off += 64
+		ctr += 1u32
+		b += 1
+	}
+}
+
+/// XORs `src` into `dst` using OpenSSH ChaCha20 starting at `startCounter`.
+fun OpenSshChaCha20Xor(key: Array[U32, 8], seqno: U64, startCounter: U32, src: Slice[U8], dst: Slice[U8]) {
+	let n = src.Len()
+	let nw = SeqnoToNonceWords(seqno)
+	var ctr = startCounter
+	var off: I64 = 0
+	let blocks = n / 64
+	if blocks > 0 {
+		// SAFETY: `blocks * 64 <= n == src.Len() == dst.Len()`.
+		fixed (src, dst) {
+			unsafe OpenSshChaCha20XorBlocks(key, nw[0], nw[1], ctr, src.AsPtr(), dst.AsPtr(), blocks)
+		}
+		off = blocks * 64
+		ctr += blocks as U32
+	}
+	if off < n {
+		let ksBytes: Array[U8, 64] = Array.Zero()
+		let ksSlice = ksBytes.AsSlice()
+		var blk = OpenSshChaCha20Block(key, ctr, 0u32, nw[0], nw[1])
+		// SAFETY: `ksSlice` is 64 bytes (`16 * 4`).
+		fixed (ksSlice) {
+			unsafe {
+				let kp = ksSlice.AsPtr()
+				var w: I64 = 0
+				for w < 16 {
+					mem.WriteUnaligned[U32]((kp + w * 4) as *U32, blk[w])
+					w += 1
+				}
+			}
+		}
+		ZeroizeU32Array16(var blk)
+		let rem = n - off
+		var i: I64 = 0
+		for i < rem {
+			dst[off + i] = src[off + i] ^ ksBytes[i]
+			i += 1
+		}
+		crypto.Zeroize(ksBytes.AsSlice())
+	}
+}
+
+/// Pure constant-time RFC 8439 Poly1305 authenticator (26-bit limbs, zero lookup tables).
+struct Poly1305 {
+	r0: U64
+	r1: U64
+	r2: U64
+	r3: U64
+	r4: U64
+	s1: U64
+	s2: U64
+	s3: U64
+	s4: U64
+	h0: U64
+	h1: U64
+	h2: U64
+	h3: U64
+	h4: U64
+	pad0: U64
+	pad1: U64
+	buf: Array[U8, 16]
+	bufLen: I64
+}
+
+def Poly1305 {
+	fun NewFromWords(otk: Array[U32, 16]) -> Poly1305 {
+		let t0 = (otk[0] & 0x0FFFFFFFu32) as U64
+		let t1 = (otk[1] & 0x0FFFFFFCu32) as U64
+		let t2 = (otk[2] & 0x0FFFFFFCu32) as U64
+		let t3 = (otk[3] & 0x0FFFFFFCu32) as U64
+
+		let r0 = t0 & POLY_MASK26
+		let r1 = ((t0 >> 26u64) | (t1 << 6u64)) & POLY_MASK26
+		let r2 = ((t1 >> 20u64) | (t2 << 12u64)) & POLY_MASK26
+		let r3 = ((t2 >> 14u64) | (t3 << 18u64)) & POLY_MASK26
+		let r4 = t3 >> 8u64
+
+		let pad0 = (otk[4] as U64) | ((otk[5] as U64) << 32u64)
+		let pad1 = (otk[6] as U64) | ((otk[7] as U64) << 32u64)
+
+		Poly1305{
+			r0: r0
+			r1: r1
+			r2: r2
+			r3: r3
+			r4: r4
+			s1: r1 * 5u64
+			s2: r2 * 5u64
+			s3: r3 * 5u64
+			s4: r4 * 5u64
+			h0: 0u64
+			h1: 0u64
+			h2: 0u64
+			h3: 0u64
+			h4: 0u64
+			pad0: pad0
+			pad1: pad1
+			buf: Array.Zero()
+			bufLen: 0
+		}
+	}
+
+	@NoGC
+	fun ProcessBlock(var self, lo: U64, hi: U64, hibit: U64) {
+		var h0 = self.h0 + (lo & POLY_MASK26)
+		var h1 = self.h1 + ((lo >> 26u64) & POLY_MASK26)
+		var h2 = self.h2 + (((lo >> 52u64) | (hi << 12u64)) & POLY_MASK26)
+		var h3 = self.h3 + ((hi >> 14u64) & POLY_MASK26)
+		var h4 = self.h4 + (hi >> 40u64) + hibit
+
+		let d0 = h0 * self.r0 + h1 * self.s4 + h2 * self.s3 + h3 * self.s2 + h4 * self.s1
+		var d1 = h0 * self.r1 + h1 * self.r0 + h2 * self.s4 + h3 * self.s3 + h4 * self.s2
+		var d2 = h0 * self.r2 + h1 * self.r1 + h2 * self.r0 + h3 * self.s4 + h4 * self.s3
+		var d3 = h0 * self.r3 + h1 * self.r2 + h2 * self.r1 + h3 * self.r0 + h4 * self.s4
+		var d4 = h0 * self.r4 + h1 * self.r3 + h2 * self.r2 + h3 * self.r1 + h4 * self.r0
+
+		var c = d0 >> 26u64
+		h0 = d0 & POLY_MASK26
+		d1 += c
+		c = d1 >> 26u64
+		h1 = d1 & POLY_MASK26
+		d2 += c
+		c = d2 >> 26u64
+		h2 = d2 & POLY_MASK26
+		d3 += c
+		c = d3 >> 26u64
+		h3 = d3 & POLY_MASK26
+		d4 += c
+		c = d4 >> 26u64
+		h4 = d4 & POLY_MASK26
+		h0 += c * 5u64
+		c = h0 >> 26u64
+		h0 &= POLY_MASK26
+		h1 += c
+
+		self.h0 = h0
+		self.h1 = h1
+		self.h2 = h2
+		self.h3 = h3
+		self.h4 = h4
+	}
+
+	@NoGC
+	unsafe fun UpdateBlocksPtr(var self, p: *U8, blocks: I64) {
+		var h0 = self.h0
+		var h1 = self.h1
+		var h2 = self.h2
+		var h3 = self.h3
+		var h4 = self.h4
+		let r0 = self.r0
+		let r1 = self.r1
+		let r2 = self.r2
+		let r3 = self.r3
+		let r4 = self.r4
+		let s1 = self.s1
+		let s2 = self.s2
+		let s3 = self.s3
+		let s4 = self.s4
+		let hibit = 1u64 << 24u64
+		var b: I64 = 0
+		var off: I64 = 0
+		for b < blocks {
+			let lo = unsafe mem.ReadUnaligned[U64]((p + off) as *U64)
+			let hi = unsafe mem.ReadUnaligned[U64]((p + off + 8) as *U64)
+			h0 += lo & POLY_MASK26
+			h1 += (lo >> 26u64) & POLY_MASK26
+			h2 += ((lo >> 52u64) | (hi << 12u64)) & POLY_MASK26
+			h3 += (hi >> 14u64) & POLY_MASK26
+			h4 += (hi >> 40u64) + hibit
+
+			let d0 = h0 * r0 + h1 * s4 + h2 * s3 + h3 * s2 + h4 * s1
+			var d1 = h0 * r1 + h1 * r0 + h2 * s4 + h3 * s3 + h4 * s2
+			var d2 = h0 * r2 + h1 * r1 + h2 * r0 + h3 * s4 + h4 * s3
+			var d3 = h0 * r3 + h1 * r2 + h2 * r1 + h3 * r0 + h4 * s4
+			var d4 = h0 * r4 + h1 * r3 + h2 * r2 + h3 * r1 + h4 * r0
+
+			var c = d0 >> 26u64
+			h0 = d0 & POLY_MASK26
+			d1 += c
+			c = d1 >> 26u64
+			h1 = d1 & POLY_MASK26
+			d2 += c
+			c = d2 >> 26u64
+			h2 = d2 & POLY_MASK26
+			d3 += c
+			c = d3 >> 26u64
+			h3 = d3 & POLY_MASK26
+			d4 += c
+			c = d4 >> 26u64
+			h4 = d4 & POLY_MASK26
+			h0 += c * 5u64
+			c = h0 >> 26u64
+			h0 &= POLY_MASK26
+			h1 += c
+			off += 16
+			b += 1
+		}
+		self.h0 = h0
+		self.h1 = h1
+		self.h2 = h2
+		self.h3 = h3
+		self.h4 = h4
+	}
+
+	fun Update(var self, data: Slice[U8]) {
+		let n = data.Len()
+		var off: I64 = 0
+		if self.bufLen > 0 {
+			let space = 16 - self.bufLen
+			let take = if n < space { n } else { space }
+			var i: I64 = 0
+			for i < take {
+				self.buf[self.bufLen + i] = data[i]
+				i += 1
+			}
+			self.bufLen += take
+			off += take
+			if self.bufLen == 16 {
+				let bs = self.buf.AsSlice()
+				self.ProcessBlock(ReadU64LEUnchecked(bs, 0), ReadU64LEUnchecked(bs, 8), 1u64 << 24u64)
+				self.bufLen = 0
+			}
+		}
+		let remBlocks = (n - off) / 16
+		if remBlocks > 0 {
+			// SAFETY: `off + remBlocks * 16 <= n == data.Len()`.
+			fixed (data) {
+				unsafe self.UpdateBlocksPtr(data.AsPtr() + off, remBlocks)
+			}
+			off += remBlocks * 16
+		}
+		if off < n {
+			let rem = n - off
+			var i: I64 = 0
+			for i < rem {
+				self.buf[i] = data[off + i]
+				i += 1
+			}
+			self.bufLen = rem
+		}
+	}
+
+	fun Finish(var self) -> Array[U8, 16] {
+		if self.bufLen > 0 {
+			var tail: Array[U8, 16] = Array.Zero()
+			var i: I64 = 0
+			for i < self.bufLen {
+				tail[i] = self.buf[i]
+				i += 1
+			}
+			tail[self.bufLen] = 1u8
+			let ts = tail.AsSlice()
+			self.ProcessBlock(ReadU64LEUnchecked(ts, 0), ReadU64LEUnchecked(ts, 8), 0u64)
+			self.bufLen = 0
+		}
+
+		var h0 = self.h0
+		var h1 = self.h1
+		var h2 = self.h2
+		var h3 = self.h3
+		var h4 = self.h4
+		var c = h1 >> 26u64
+		h1 &= POLY_MASK26
+		h2 += c
+		c = h2 >> 26u64
+		h2 &= POLY_MASK26
+		h3 += c
+		c = h3 >> 26u64
+		h3 &= POLY_MASK26
+		h4 += c
+		c = h4 >> 26u64
+		h4 &= POLY_MASK26
+		h0 += c * 5u64
+		c = h0 >> 26u64
+		h0 &= POLY_MASK26
+		h1 += c
+		c = h1 >> 26u64
+		h1 &= POLY_MASK26
+		h2 += c
+		c = h2 >> 26u64
+		h2 &= POLY_MASK26
+		h3 += c
+		c = h3 >> 26u64
+		h3 &= POLY_MASK26
+		h4 += c
+
+		var g0 = h0 + 5u64
+		c = g0 >> 26u64
+		g0 &= POLY_MASK26
+		var g1 = h1 + c
+		c = g1 >> 26u64
+		g1 &= POLY_MASK26
+		var g2 = h2 + c
+		c = g2 >> 26u64
+		g2 &= POLY_MASK26
+		var g3 = h3 + c
+		c = g3 >> 26u64
+		g3 &= POLY_MASK26
+		let g4 = h4 + c - (1u64 << 26u64)
+
+		// Constant-time select h if h < p, or g if h >= p
+		let mask = (g4 >> 63u64) - 1u64
+		let nmask = ~mask
+		h0 = (h0 & nmask) | (g0 & mask)
+		h1 = (h1 & nmask) | (g1 & mask)
+		h2 = (h2 & nmask) | (g2 & mask)
+		h3 = (h3 & nmask) | (g3 & mask)
+		h4 = (h4 & nmask) | (g4 & mask)
+
+		let f0 = h0 | (h1 << 26u64) | (h2 << 52u64)
+		let f1 = (h2 >> 12u64) | (h3 << 14u64) | (h4 << 40u64)
+		let out0 = f0 + self.pad0
+		let carry = ((f0 & self.pad0) | ((f0 | self.pad0) & ~out0)) >> 63u64
+		let out1 = f1 + self.pad1 + carry
+
+		let out: Array[U8, 16] = Array.Zero()
+		let os = out.AsSlice()
+		// SAFETY: `os` is 16 bytes; writes two LE U64 values at offsets 0 and 8.
+		fixed (os) {
+			unsafe {
+				mem.WriteUnaligned[U64](os.AsPtr() as *U64, out0)
+				mem.WriteUnaligned[U64]((os.AsPtr() + 8) as *U64, out1)
+			}
+		}
+		self.Zeroize()
+		out
+	}
+
+	fun Zeroize(var self) {
+		self.r0 = 0u64
+		self.r1 = 0u64
+		self.r2 = 0u64
+		self.r3 = 0u64
+		self.r4 = 0u64
+		self.s1 = 0u64
+		self.s2 = 0u64
+		self.s3 = 0u64
+		self.s4 = 0u64
+		self.h0 = 0u64
+		self.h1 = 0u64
+		self.h2 = 0u64
+		self.h3 = 0u64
+		self.h4 = 0u64
+		self.pad0 = 0u64
+		self.pad1 = 0u64
+		crypto.Zeroize(self.buf.AsSlice())
+		self.bufLen = 0
+	}
+}
+
+fun ZeroizeU32Array8(var a: Array[U32, 8]) {
+	var i: I64 = 0
+	for i < 8 {
+		a[i] = 0u32
+		i += 1
+	}
+}
+
+@NoGC
+fun ZeroizeU32Array16(var a: Array[U32, 16]) {
+	var i: I64 = 0
+	for i < 16 {
+		a[i] = 0u32
+		i += 1
+	}
+}
+
+/// Increments the 64-bit big-endian invocation counter in `iv[4..12]` per RFC 5647 §7.1.
+fun IncrementGcmNonce(var iv: Array[U8, 12]) {
+	var i: I64 = 11
+	for i >= 4 {
+		let next = iv[i] as U32 + 1u32
+		iv[i] = (next & 0xFFu32) as U8
+		if (next & 0x100u32) == 0u32 {
+			return
+		}
+		i -= 1
+	}
+}
+
+/// Stateful directional SSH-2 AEAD cipher (one instance for outbound, one for inbound).
+pub struct SshAead {
+	suite: CipherSuite
+	aes: ?crypto.AesGcm
+	gcmIv: Array[U8, 12]
+	k1Words: Array[U32, 8]
+	k2Words: Array[U32, 8]
+	packetsProcessed: U64
+}
+
+def SshAead {
+	/// Constructs an unencrypted pass-through placeholder (pre-`NEWKEYS`).
+	pub fun None() -> SshAead {
+		SshAead{
+			suite: .None
+			aes: .None
+			gcmIv: Array.Zero()
+			k1Words: Array.Zero()
+			k2Words: Array.Zero()
+			packetsProcessed: 0u64
+		}
+	}
+
+	/// Initializes a directional AEAD cipher for `suite` with derived `key` and `iv`.
+	pub fun New(suite: CipherSuite, key: Slice[U8], iv: Slice[U8]) -> SshAead ! SshError {
+		match suite {
+			.None => .Ok(SshAead.None())
+			.Aes256Gcm => {
+				if key.Len() != 32 || iv.Len() != 12 {
+					return .Err(SshError.New(.CryptoError, "aead: aes256-gcm requires 32B key and 12B IV"))
+				}
+				let aes = match crypto.AesGcm.New256(key) {
+					.Ok(c) => c
+					.Err(_) => return .Err(SshError.New(.CryptoError, "aead: failed to initialize AES-256-GCM"))
+				}
+				var gcmIv: Array[U8, 12] = Array.Zero()
+				var i: I64 = 0
+				for i < 12 {
+					gcmIv[i] = iv[i]
+					i += 1
+				}
+				.Ok(SshAead{
+					suite: .Aes256Gcm
+					aes: .Some(aes)
+					gcmIv: gcmIv
+					k1Words: Array.Zero()
+					k2Words: Array.Zero()
+					packetsProcessed: 0u64
+				})
+			}
+			.ChaCha20Poly1305 => {
+				if key.Len() != 64 {
+					return .Err(SshError.New(.CryptoError, "aead: chacha20-poly1305@openssh.com requires 64B key"))
+				}
+				// OpenSSH PROTOCOL.chacha20poly1305: K_2 = key[0..32] (main), K_1 = key[32..64] (header length).
+				var k2: Array[U32, 8] = Array.Zero()
+				var k1: Array[U32, 8] = Array.Zero()
+				var i: I64 = 0
+				for i < 8 {
+					k2[i] = ReadU32LEUnchecked(key, i * 4)
+					k1[i] = ReadU32LEUnchecked(key, 32 + i * 4)
+					i += 1
+				}
+				.Ok(SshAead{
+					suite: .ChaCha20Poly1305
+					aes: .None
+					gcmIv: Array.Zero()
+					k1Words: k1
+					k2Words: k2
+					packetsProcessed: 0u64
+				})
+			}
+		}
+	}
+
+	/// Returns the configured cipher suite.
+	pub fun Suite(self) -> CipherSuite {
+		self.suite
+	}
+
+	/// Securely clears all key schedules and nonce state.
+	pub fun Zeroize(var self) {
+		if let .Some(c) = self.aes {
+			var cipher = c
+			cipher.Zeroize()
+			self.aes = .None
+		}
+		crypto.Zeroize(self.gcmIv.AsSlice())
+		ZeroizeU32Array8(var self.k1Words)
+		ZeroizeU32Array8(var self.k2Words)
+		self.suite = .None
+		self.packetsProcessed = 0u64
+	}
+
+	/// Seals an SSH packet (`lenBytes` = 4-byte BE packet length, `body` = `pad_len || payload || pad`)
+	/// into `out` (`header(4) || ciphertext || tag(16)`).
+	pub fun SealPacketInto(
+		var self,
+		out: List[U8],
+		seqno: U64,
+		lenBytes: Slice[U8],
+		body: Slice[U8],
+	) -> Unit ! SshError {
+		if lenBytes.Len() != 4 {
+			return .Err(SshError.New(.CryptoError, "aead: packet length header must be 4 bytes"))
+		}
+		if self.packetsProcessed >= MAX_AEAD_PACKETS_PER_KEY {
+			return .Err(SshError.New(.CryptoError, "aead: per-key packet limit reached; rekey required"))
+		}
+		match self.suite {
+			.None => {
+				out.AppendSlice(lenBytes)
+				out.AppendSlice(body)
+				.Ok(.())
+			}
+			.Aes256Gcm => {
+				let aes = match self.aes {
+					.Some(c) => c
+					.None => return .Err(SshError.New(.CryptoError, "aead: cipher zeroized"))
+				}
+				out.Reserve(4 + body.Len() + 16)
+				out.AppendSlice(lenBytes)
+				match aes.SealInto(out, self.gcmIv.AsSlice(), body, lenBytes) {
+					.Ok(_) => {}
+					.Err(_) => return .Err(SshError.New(.CryptoError, "aead: AES-256-GCM seal failed"))
+				}
+				IncrementGcmNonce(var self.gcmIv)
+				self.packetsProcessed += 1u64
+				.Ok(.())
+			}
+			.ChaCha20Poly1305 => {
+				let nw = SeqnoToNonceWords(seqno)
+				// Encrypt 4-byte packet length with K_1 counter=0.
+				var hdrBlk = OpenSshChaCha20Block(self.k1Words, 0u32, 0u32, nw[0], nw[1])
+				let hdrMask = hdrBlk[0]
+				ZeroizeU32Array16(var hdrBlk)
+
+				let startLen = out.Len()
+				let bodyLen = body.Len()
+				out.Reserve(4 + bodyLen + 16)
+				// SAFETY: `Reserve(4 + bodyLen + 16)` guarantees capacity for header + body.
+				unsafe out.SetLen(startLen + 4 + bodyLen)
+				let outSlice = out.AsSlice()
+				let plainLenWord = ReadU32LEUnchecked(lenBytes, 0)
+				fixed (outSlice) {
+					unsafe mem.WriteUnaligned[U32]((outSlice.AsPtr() + startLen) as *U32, plainLenWord ^ hdrMask)
+				}
+				// Encrypt payload+padding with K_2 starting at counter=1.
+				let encBody = outSlice[startLen + 4..startLen + 4 + bodyLen]
+				OpenSshChaCha20Xor(self.k2Words, seqno, 1u32, body, encBody)
+
+				// Compute Poly1305 tag over enc_len || enc_body using K_2 counter=0 one-time key.
+				var otk = OpenSshChaCha20Block(self.k2Words, 0u32, 0u32, nw[0], nw[1])
+				var poly = Poly1305.NewFromWords(otk)
+				ZeroizeU32Array16(var otk)
+				poly.Update(outSlice[startLen..startLen + 4 + bodyLen])
+				let tag = poly.Finish()
+				out.AppendSlice(tag.AsSlice())
+				self.packetsProcessed += 1u64
+				.Ok(.())
+			}
+		}
+	}
+
+	/// Decrypts the 4-byte encrypted packet length header without advancing AEAD state
+	/// (returns the unencrypted length directly for `None` and `Aes256Gcm`).
+	pub fun PeekPacketLength(self, seqno: U64, encLenBytes: Slice[U8]) -> U32 ! SshError {
+		if encLenBytes.Len() != 4 {
+			return .Err(SshError.New(.Protocol, "aead: truncated packet length header"))
+		}
+		match self.suite {
+			.None => ReadU32BE(encLenBytes, 0)
+			.Aes256Gcm => ReadU32BE(encLenBytes, 0)
+			.ChaCha20Poly1305 => {
+				let nw = SeqnoToNonceWords(seqno)
+				var hdrBlk = OpenSshChaCha20Block(self.k1Words, 0u32, 0u32, nw[0], nw[1])
+				let mask = hdrBlk[0]
+				ZeroizeU32Array16(var hdrBlk)
+				let decLe = ReadU32LEUnchecked(encLenBytes, 0) ^ mask
+				.Ok(bits.SwapBytes32(decLe))
+			}
+		}
+	}
+
+	/// Authenticates and decrypts a full wire frame (`encLen(4) || encBody(pktLen) || tag(16)`)
+	/// into `out` (`pad_len || payload || pad`). Verifies authentication tag strictly BEFORE decryption.
+	pub fun OpenPacketInto(var self, out: List[U8], seqno: U64, wireFrame: Slice[U8]) -> Unit ! SshError {
+		if self.packetsProcessed >= MAX_AEAD_PACKETS_PER_KEY {
+			return .Err(SshError.New(.CryptoError, "aead: per-key packet limit reached; rekey required"))
+		}
+		let tagLen = self.suite.TagLen()
+		if wireFrame.Len() < 4 + tagLen {
+			return .Err(SshError.New(.Protocol, "aead: wire frame shorter than header + tag"))
+		}
+		let hdr = wireFrame[0..4]
+		let bodyEnd = wireFrame.Len() - tagLen
+		match self.suite {
+			.None => {
+				out.AppendSlice(wireFrame[4..wireFrame.Len()])
+				.Ok(.())
+			}
+			.Aes256Gcm => {
+				let aes = match self.aes {
+					.Some(c) => c
+					.None => return .Err(SshError.New(.CryptoError, "aead: cipher zeroized"))
+				}
+				let ctAndTag = wireFrame[4..wireFrame.Len()]
+				match aes.OpenInto(out, self.gcmIv.AsSlice(), ctAndTag, hdr) {
+					.Ok(_) => {}
+					.Err(_) => return .Err(SshError.New(.CryptoError, "aead: AES-256-GCM authentication failed"))
+				}
+				IncrementGcmNonce(var self.gcmIv)
+				self.packetsProcessed += 1u64
+				.Ok(.())
+			}
+			.ChaCha20Poly1305 => {
+				let nw = SeqnoToNonceWords(seqno)
+				let givenTag = wireFrame[bodyEnd..wireFrame.Len()]
+				// Verify Poly1305 tag over enc_len || enc_body BEFORE decrypting.
+				var otk = OpenSshChaCha20Block(self.k2Words, 0u32, 0u32, nw[0], nw[1])
+				var poly = Poly1305.NewFromWords(otk)
+				ZeroizeU32Array16(var otk)
+				poly.Update(wireFrame[0..bodyEnd])
+				let expectedTag = poly.Finish()
+				if !crypto.ConstantTimeEq(expectedTag.AsSlice(), givenTag) {
+					return .Err(SshError.New(.CryptoError, "aead: chacha20-poly1305 authentication failed"))
+				}
+				let encBody = wireFrame[4..bodyEnd]
+				let bodyLen = encBody.Len()
+				let startLen = out.Len()
+				out.Reserve(bodyLen)
+				// SAFETY: `Reserve(bodyLen)` guarantees capacity; all `bodyLen` bytes are written immediately.
+				unsafe out.SetLen(startLen + bodyLen)
+				OpenSshChaCha20Xor(self.k2Words, seqno, 1u32, encBody, out.AsSlice()[startLen..startLen + bodyLen])
+				self.packetsProcessed += 1u64
+				.Ok(.())
+			}
+		}
+	}
+}

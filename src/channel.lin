@@ -1,0 +1,381 @@
+//! RFC 4252 user authentication (`password`, `publickey` `ssh-ed25519`) and
+//! RFC 4254 `session` channel message codecs (`exec`, `env`, `subsystem`, window flow control,
+//! stdout/stderr data, EOF, close, and `exit-status`).
+//!
+//! Pure Sans-IO; compiles on `native`, `x86_64-linux`, `wasm32-wasi`, and `js-none`.
+
+import std.crypto
+
+/// Client authentication credentials for RFC 4252 `ssh-userauth`.
+pub enum SshAuth {
+	Password(String)
+	Ed25519(Array[U8, 32])
+}
+
+/// Validates an SSH username (non-empty, bounded, no NUL or control characters).
+pub fun ValidateUsername(username: String) -> Unit ! SshError {
+	if username.Len() == 0 || username.Len() > 256 {
+		return .Err(SshError.New(.InvalidInput, "auth: username length must be 1..=256"))
+	}
+	let bs = username.Bytes()
+	var i: I64 = 0
+	for i < bs.Len() {
+		if bs[i] < 0x20u8 || bs[i] == 0x7Fu8 {
+			return .Err(SshError.New(.InvalidInput, "auth: username contains control character"))
+		}
+		i += 1
+	}
+	.Ok(.())
+}
+
+/// Encodes `SSH_MSG_SERVICE_REQUEST` (message 5) for `serviceName` (e.g. `"ssh-userauth"`).
+pub fun EncodeServiceRequest(serviceName: String) -> List[U8] {
+	let out = List[U8].WithCapacity(5 + serviceName.Len())
+	out.Push(SSH_MSG_SERVICE_REQUEST)
+	AppendSshString(out, serviceName)
+	out
+}
+
+/// Encodes `SSH_MSG_SERVICE_ACCEPT` (message 6).
+pub fun EncodeServiceAccept(serviceName: String) -> List[U8] {
+	let out = List[U8].WithCapacity(5 + serviceName.Len())
+	out.Push(SSH_MSG_SERVICE_ACCEPT)
+	AppendSshString(out, serviceName)
+	out
+}
+
+/// Decodes `SSH_MSG_SERVICE_ACCEPT` and returns the accepted service name.
+pub fun DecodeServiceAccept(payload: Slice[U8]) -> String ! SshError {
+	var r = WireReader.New(payload)
+	let msg = try r.ReadU8()
+	if msg != SSH_MSG_SERVICE_ACCEPT {
+		return .Err(SshError.New(.Protocol, "auth: expected SSH_MSG_SERVICE_ACCEPT"))
+	}
+	let name = try r.ReadString(256)
+	try r.ExpectEof()
+	.Ok(name)
+}
+
+/// Encodes RFC 4252 §8 `password` `SSH_MSG_USERAUTH_REQUEST` (message 50).
+pub fun EncodeUserAuthPassword(username: String, password: String) -> List[U8] ! SshError {
+	try ValidateUsername(username)
+	let out = List[U8].WithCapacity(40 + username.Len() + password.Len())
+	out.Push(SSH_MSG_USERAUTH_REQUEST)
+	AppendSshString(out, username)
+	AppendSshString(out, "ssh-connection")
+	AppendSshString(out, "password")
+	out.Push(0u8)
+	AppendSshString(out, password)
+	.Ok(out)
+}
+
+/// Builds the RFC 4252 §7 `publickey` signature preimage:
+/// `string(session_id) || byte(50) || string(username) || string("ssh-connection") || string("publickey") || boolean(TRUE) || string("ssh-ed25519") || string(pubKeyBlob)`.
+pub fun BuildPublicKeySignPayload(sessionId: Array[U8, 32], username: String, pubKeyBlob: Slice[U8]) -> List[U8] {
+	let out = List[U8].WithCapacity(128 + username.Len() + pubKeyBlob.Len())
+	AppendSshBytes(out, sessionId.AsSlice())
+	out.Push(SSH_MSG_USERAUTH_REQUEST)
+	AppendSshString(out, username)
+	AppendSshString(out, "ssh-connection")
+	AppendSshString(out, "publickey")
+	out.Push(1u8)
+	AppendSshString(out, "ssh-ed25519")
+	AppendSshBytes(out, pubKeyBlob)
+	out
+}
+
+/// Encodes RFC 4252 §7 `publickey` `SSH_MSG_USERAUTH_REQUEST` signed with an Ed25519 32-byte seed.
+pub fun EncodeUserAuthEd25519(sessionId: Array[U8, 32], username: String, seed: Array[U8, 32]) -> List[U8] ! SshError {
+	try ValidateUsername(username)
+	let pubKey = crypto.Ed25519PublicKey(seed)
+	let pubBlob = EncodeEd25519HostKeyBlob(pubKey)
+	let signData = BuildPublicKeySignPayload(sessionId, username, pubBlob.AsSlice())
+	let sig = crypto.Ed25519SignWithPublicKey(seed, pubKey, signData.AsSlice())
+	let sigBlob = EncodeEd25519SignatureBlob(sig)
+
+	let out = List[U8].WithCapacity(128 + username.Len() + pubBlob.Len() + sigBlob.Len())
+	out.Push(SSH_MSG_USERAUTH_REQUEST)
+	AppendSshString(out, username)
+	AppendSshString(out, "ssh-connection")
+	AppendSshString(out, "publickey")
+	out.Push(1u8)
+	AppendSshString(out, "ssh-ed25519")
+	AppendSshBytes(out, pubBlob.AsSlice())
+	AppendSshBytes(out, sigBlob.AsSlice())
+	.Ok(out)
+}
+
+/// Parsed `SSH_MSG_USERAUTH_REQUEST` (for server/test verification).
+pub struct UserAuthRequest {
+	pub username: String
+	pub service: String
+	pub method: String
+	pub password: String
+	pub hasSignature: Bool
+	pub keyAlg: String
+	pub pubKeyBlob: List[U8]
+	pub sigBlob: List[U8]
+}
+
+/// Decodes an `SSH_MSG_USERAUTH_REQUEST` (supporting `password` and `publickey`).
+pub fun DecodeUserAuthRequest(payload: Slice[U8]) -> UserAuthRequest ! SshError {
+	var r = WireReader.New(payload)
+	let msg = try r.ReadU8()
+	if msg != SSH_MSG_USERAUTH_REQUEST {
+		return .Err(SshError.New(.Protocol, "auth: expected SSH_MSG_USERAUTH_REQUEST"))
+	}
+	let username = try r.ReadString(256)
+	let service = try r.ReadString(64)
+	let method = try r.ReadString(64)
+	if method == "password" {
+		let changePw = try r.ReadBool()
+		if changePw {
+			return .Err(SshError.New(.AuthFailed, "auth: password change request unsupported"))
+		}
+		let pw = try r.ReadString(4096)
+		try r.ExpectEof()
+		return .Ok(UserAuthRequest{
+			username: username
+			service: service
+			method: method
+			password: pw
+			hasSignature: false
+			keyAlg: ""
+			pubKeyBlob: []
+			sigBlob: []
+		})
+	}
+	if method == "publickey" {
+		let hasSig = try r.ReadBool()
+		let keyAlg = try r.ReadString(64)
+		let pk = try r.ReadBytes(4096)
+		let pkList = List[U8].WithCapacity(pk.Len())
+		if pk.Len() > 0 {
+			pkList.AppendSlice(pk)
+		}
+		let sigList: List[U8] = []
+		if hasSig {
+			let sig = try r.ReadBytes(4096)
+			if sig.Len() > 0 {
+				sigList.AppendSlice(sig)
+			}
+		}
+		try r.ExpectEof()
+		return .Ok(UserAuthRequest{
+			username: username
+			service: service
+			method: method
+			password: ""
+			hasSignature: hasSig
+			keyAlg: keyAlg
+			pubKeyBlob: pkList
+			sigBlob: sigList
+		})
+	}
+	.Err(SshError.New(.AuthFailed, "auth: unsupported authentication method: " + method))
+}
+
+/// Encodes `SSH_MSG_CHANNEL_OPEN` (message 90) for a `"session"` channel.
+pub fun EncodeChannelOpenSession(senderChannel: U32, initialWindow: U32, maxPacket: U32) -> List[U8] {
+	let out = List[U8].WithCapacity(24)
+	out.Push(SSH_MSG_CHANNEL_OPEN)
+	AppendSshString(out, "session")
+	AppendU32BE(out, senderChannel)
+	AppendU32BE(out, initialWindow)
+	AppendU32BE(out, maxPacket)
+	out
+}
+
+/// Parsed `SSH_MSG_CHANNEL_OPEN` message.
+pub struct ChannelOpenMsg {
+	pub channelType: String
+	pub senderChannel: U32
+	pub initialWindow: U32
+	pub maxPacket: U32
+}
+
+/// Decodes `SSH_MSG_CHANNEL_OPEN` (message 90).
+pub fun DecodeChannelOpen(payload: Slice[U8]) -> ChannelOpenMsg ! SshError {
+	var r = WireReader.New(payload)
+	let msg = try r.ReadU8()
+	if msg != SSH_MSG_CHANNEL_OPEN {
+		return .Err(SshError.New(.Protocol, "channel: expected SSH_MSG_CHANNEL_OPEN"))
+	}
+	let ctype = try r.ReadString(64)
+	let sender = try r.ReadU32()
+	let win = try r.ReadU32()
+	let maxPkt = try r.ReadU32()
+	.Ok(ChannelOpenMsg{
+		channelType: ctype
+		senderChannel: sender
+		initialWindow: win
+		maxPacket: maxPkt
+	})
+}
+
+/// Parsed `SSH_MSG_CHANNEL_OPEN_CONFIRMATION` (message 91).
+pub struct ChannelOpenConfirmation {
+	pub recipientChannel: U32
+	pub senderChannel: U32
+	pub initialWindow: U32
+	pub maxPacket: U32
+}
+
+/// Encodes `SSH_MSG_CHANNEL_OPEN_CONFIRMATION` (message 91).
+pub fun EncodeChannelOpenConfirmation(
+	recipientChannel: U32,
+	senderChannel: U32,
+	initialWindow: U32,
+	maxPacket: U32,
+) -> List[U8] {
+	let out = List[U8].WithCapacity(17)
+	out.Push(SSH_MSG_CHANNEL_OPEN_CONFIRMATION)
+	AppendU32BE(out, recipientChannel)
+	AppendU32BE(out, senderChannel)
+	AppendU32BE(out, initialWindow)
+	AppendU32BE(out, maxPacket)
+	out
+}
+
+/// Decodes `SSH_MSG_CHANNEL_OPEN_CONFIRMATION` (message 91).
+pub fun DecodeChannelOpenConfirmation(payload: Slice[U8]) -> ChannelOpenConfirmation ! SshError {
+	var r = WireReader.New(payload)
+	let msg = try r.ReadU8()
+	if msg != SSH_MSG_CHANNEL_OPEN_CONFIRMATION {
+		return .Err(SshError.New(.Protocol, "channel: expected SSH_MSG_CHANNEL_OPEN_CONFIRMATION"))
+	}
+	let recip = try r.ReadU32()
+	let sender = try r.ReadU32()
+	let win = try r.ReadU32()
+	let maxPkt = try r.ReadU32()
+	.Ok(ChannelOpenConfirmation{
+		recipientChannel: recip
+		senderChannel: sender
+		initialWindow: win
+		maxPacket: maxPkt
+	})
+}
+
+/// Encodes `SSH_MSG_CHANNEL_WINDOW_ADJUST` (message 93).
+pub fun EncodeChannelWindowAdjust(recipientChannel: U32, bytesToAdd: U32) -> List[U8] {
+	let out = List[U8].WithCapacity(9)
+	out.Push(SSH_MSG_CHANNEL_WINDOW_ADJUST)
+	AppendU32BE(out, recipientChannel)
+	AppendU32BE(out, bytesToAdd)
+	out
+}
+
+/// Encodes `SSH_MSG_CHANNEL_DATA` (message 94).
+pub fun EncodeChannelData(recipientChannel: U32, data: Slice[U8]) -> List[U8] {
+	let out = List[U8].WithCapacity(9 + data.Len())
+	out.Push(SSH_MSG_CHANNEL_DATA)
+	AppendU32BE(out, recipientChannel)
+	AppendSshBytes(out, data)
+	out
+}
+
+/// Encodes `SSH_MSG_CHANNEL_EXTENDED_DATA` (message 95), e.g. stderr (`SSH_EXTENDED_DATA_STDERR`).
+pub fun EncodeChannelExtendedData(recipientChannel: U32, dataType: U32, data: Slice[U8]) -> List[U8] {
+	let out = List[U8].WithCapacity(13 + data.Len())
+	out.Push(SSH_MSG_CHANNEL_EXTENDED_DATA)
+	AppendU32BE(out, recipientChannel)
+	AppendU32BE(out, dataType)
+	AppendSshBytes(out, data)
+	out
+}
+
+/// Encodes `SSH_MSG_CHANNEL_EOF` (message 96).
+pub fun EncodeChannelEof(recipientChannel: U32) -> List[U8] {
+	let out = List[U8].WithCapacity(5)
+	out.Push(SSH_MSG_CHANNEL_EOF)
+	AppendU32BE(out, recipientChannel)
+	out
+}
+
+/// Encodes `SSH_MSG_CHANNEL_CLOSE` (message 97).
+pub fun EncodeChannelClose(recipientChannel: U32) -> List[U8] {
+	let out = List[U8].WithCapacity(5)
+	out.Push(SSH_MSG_CHANNEL_CLOSE)
+	AppendU32BE(out, recipientChannel)
+	out
+}
+
+/// Encodes `SSH_MSG_CHANNEL_REQUEST` (message 98) with `"exec"` command.
+pub fun EncodeChannelExecRequest(recipientChannel: U32, command: String, wantReply: Bool) -> List[U8] {
+	let out = List[U8].WithCapacity(18 + command.Len())
+	out.Push(SSH_MSG_CHANNEL_REQUEST)
+	AppendU32BE(out, recipientChannel)
+	AppendSshString(out, "exec")
+	out.Push(if wantReply { 1u8 } else { 0u8 })
+	AppendSshString(out, command)
+	out
+}
+
+/// Encodes `SSH_MSG_CHANNEL_REQUEST` (message 98) with `"env"` name/value pair.
+pub fun EncodeChannelEnvRequest(recipientChannel: U32, name: String, value: String, wantReply: Bool) -> List[U8] {
+	let out = List[U8].WithCapacity(21 + name.Len() + value.Len())
+	out.Push(SSH_MSG_CHANNEL_REQUEST)
+	AppendU32BE(out, recipientChannel)
+	AppendSshString(out, "env")
+	out.Push(if wantReply { 1u8 } else { 0u8 })
+	AppendSshString(out, name)
+	AppendSshString(out, value)
+	out
+}
+
+/// Encodes `SSH_MSG_CHANNEL_REQUEST` (message 98) with `"subsystem"` (e.g. `"sftp"`).
+pub fun EncodeChannelSubsystemRequest(recipientChannel: U32, subsystem: String, wantReply: Bool) -> List[U8] {
+	let out = List[U8].WithCapacity(23 + subsystem.Len())
+	out.Push(SSH_MSG_CHANNEL_REQUEST)
+	AppendU32BE(out, recipientChannel)
+	AppendSshString(out, "subsystem")
+	out.Push(if wantReply { 1u8 } else { 0u8 })
+	AppendSshString(out, subsystem)
+	out
+}
+
+/// Encodes `SSH_MSG_CHANNEL_REQUEST` (message 98) with `"exit-status"`.
+pub fun EncodeChannelExitStatus(recipientChannel: U32, exitCode: U32) -> List[U8] {
+	let out = List[U8].WithCapacity(25)
+	out.Push(SSH_MSG_CHANNEL_REQUEST)
+	AppendU32BE(out, recipientChannel)
+	AppendSshString(out, "exit-status")
+	out.Push(0u8)
+	AppendU32BE(out, exitCode)
+	out
+}
+
+/// Encodes `SSH_MSG_CHANNEL_SUCCESS` (message 99).
+pub fun EncodeChannelSuccess(recipientChannel: U32) -> List[U8] {
+	let out = List[U8].WithCapacity(5)
+	out.Push(SSH_MSG_CHANNEL_SUCCESS)
+	AppendU32BE(out, recipientChannel)
+	out
+}
+
+/// Encodes `SSH_MSG_CHANNEL_FAILURE` (message 100).
+pub fun EncodeChannelFailure(recipientChannel: U32) -> List[U8] {
+	let out = List[U8].WithCapacity(5)
+	out.Push(SSH_MSG_CHANNEL_FAILURE)
+	AppendU32BE(out, recipientChannel)
+	out
+}
+
+/// Result of executing a remote command over an SSH-2 `session` channel.
+pub struct ExecOutput {
+	pub stdout: List[U8]
+	pub stderr: List[U8]
+	pub exitCode: U32
+}
+
+def ExecOutput {
+	/// Returns `stdout` decoded as a UTF-8 `String`.
+	pub fun StdoutString(self) -> String {
+		String.FromBytes(self.stdout.AsSlice())
+	}
+
+	/// Returns `stderr` decoded as a UTF-8 `String`.
+	pub fun StderrString(self) -> String {
+		String.FromBytes(self.stderr.AsSlice())
+	}
+}

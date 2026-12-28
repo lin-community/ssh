@@ -1,0 +1,121 @@
+//! Structured error types and limits for the pure-Lin SSH-2 client and SFTP v3 protocol.
+
+/// Error categories returned by SSH-2 transport, handshake, authentication, channel, and SFTP operations.
+pub enum SshErrorKind {
+	Protocol
+	Io
+	KexFailed
+	HostKeyUnknown
+	HostKeyMismatch
+	AuthFailed
+	CryptoError
+	ChannelError
+	SftpError
+	LimitExceeded
+	InvalidInput
+	Closed
+}
+
+def SshErrorKind: Eq {
+	pub fun Eq(self, other: SshErrorKind) -> Bool {
+		self.Code() == other.Code()
+	}
+
+	fun Code(self) -> I64 {
+		match self {
+			.Protocol => 1
+			.Io => 2
+			.KexFailed => 3
+			.HostKeyUnknown => 4
+			.HostKeyMismatch => 5
+			.AuthFailed => 6
+			.CryptoError => 7
+			.ChannelError => 8
+			.SftpError => 9
+			.LimitExceeded => 10
+			.InvalidInput => 11
+			.Closed => 12
+		}
+	}
+
+	/// Returns a stable string identifier for this error category.
+	pub fun Name(self) -> String {
+		match self {
+			.Protocol => "Protocol"
+			.Io => "Io"
+			.KexFailed => "KexFailed"
+			.HostKeyUnknown => "HostKeyUnknown"
+			.HostKeyMismatch => "HostKeyMismatch"
+			.AuthFailed => "AuthFailed"
+			.CryptoError => "CryptoError"
+			.ChannelError => "ChannelError"
+			.SftpError => "SftpError"
+			.LimitExceeded => "LimitExceeded"
+			.InvalidInput => "InvalidInput"
+			.Closed => "Closed"
+		}
+	}
+}
+
+/// Structured error returned by all SSH-2 and SFTP operations.
+///
+/// Error messages never include plaintext passwords, private keys, or session secrets.
+pub struct SshError {
+	pub kind: SshErrorKind
+	pub message: String
+}
+
+def SshError {
+	/// Constructs a new `SshError`.
+	pub fun New(kind: SshErrorKind, message: String) -> SshError {
+		SshError{ kind: kind; message: message }
+	}
+}
+
+def SshError: ToString {
+	pub fun ToString(self) -> String {
+		self.kind.Name() + ": " + self.message
+	}
+}
+
+/// Hard safety limits enforced on incoming wire packets and payloads to prevent memory exhaustion.
+pub const MAX_SSH_PACKET_BYTES: I64 = 262144
+pub const MAX_SSH_BANNER_BYTES: I64 = 255
+pub const MAX_SFTP_PACKET_BYTES: I64 = 262144
+pub const MAX_SFTP_READ_CHUNK: I64 = 32768
+pub const MAX_SFTP_WRITE_CHUNK: I64 = 32768
+pub const MAX_AEAD_PACKETS_PER_KEY: U64 = 0x40000000u64
+
+/// RFC 4253 / 4252 / 4254 SSH-2 message type numbers.
+pub const SSH_MSG_DISCONNECT: U8 = 1u8
+pub const SSH_MSG_IGNORE: U8 = 2u8
+pub const SSH_MSG_UNIMPLEMENTED: U8 = 3u8
+pub const SSH_MSG_DEBUG: U8 = 4u8
+pub const SSH_MSG_SERVICE_REQUEST: U8 = 5u8
+pub const SSH_MSG_SERVICE_ACCEPT: U8 = 6u8
+pub const SSH_MSG_KEXINIT: U8 = 20u8
+pub const SSH_MSG_NEWKEYS: U8 = 21u8
+pub const SSH_MSG_KEX_ECDH_INIT: U8 = 30u8
+pub const SSH_MSG_KEX_ECDH_REPLY: U8 = 31u8
+pub const SSH_MSG_USERAUTH_REQUEST: U8 = 50u8
+pub const SSH_MSG_USERAUTH_FAILURE: U8 = 51u8
+pub const SSH_MSG_USERAUTH_SUCCESS: U8 = 52u8
+pub const SSH_MSG_USERAUTH_BANNER: U8 = 53u8
+pub const SSH_MSG_USERAUTH_PK_OK: U8 = 60u8
+pub const SSH_MSG_GLOBAL_REQUEST: U8 = 80u8
+pub const SSH_MSG_REQUEST_SUCCESS: U8 = 81u8
+pub const SSH_MSG_REQUEST_FAILURE: U8 = 82u8
+pub const SSH_MSG_CHANNEL_OPEN: U8 = 90u8
+pub const SSH_MSG_CHANNEL_OPEN_CONFIRMATION: U8 = 91u8
+pub const SSH_MSG_CHANNEL_OPEN_FAILURE: U8 = 92u8
+pub const SSH_MSG_CHANNEL_WINDOW_ADJUST: U8 = 93u8
+pub const SSH_MSG_CHANNEL_DATA: U8 = 94u8
+pub const SSH_MSG_CHANNEL_EXTENDED_DATA: U8 = 95u8
+pub const SSH_MSG_CHANNEL_EOF: U8 = 96u8
+pub const SSH_MSG_CHANNEL_CLOSE: U8 = 97u8
+pub const SSH_MSG_CHANNEL_REQUEST: U8 = 98u8
+pub const SSH_MSG_CHANNEL_SUCCESS: U8 = 99u8
+pub const SSH_MSG_CHANNEL_FAILURE: U8 = 100u8
+
+/// RFC 4254 extended data type for standard error (`SSH_EXTENDED_DATA_STDERR`).
+pub const SSH_EXTENDED_DATA_STDERR: U32 = 1u32

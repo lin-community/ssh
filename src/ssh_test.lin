@@ -1,0 +1,340 @@
+//! Pure Sans-IO unit and adversarial security tests for `ssh`.
+
+@file:When(BuildTarget.IS_TEST)
+
+import std.crypto
+import std.testing
+
+fun MustOk[T](res: T ! SshError) -> T {
+	match res {
+		.Ok(v) => v
+		.Err(e) => panic ("unexpected SshError: " + e.ToString())
+	}
+}
+
+fun ExpectSshErrKind(t: ^testing.Test, err: SshError, want: SshErrorKind, label: String) {
+	t.Equal(err.kind.Name(), want.Name(), label + ": got " + err.ToString())
+}
+
+@Test
+fun TestWireCodecMpintAndBoundaries(t: ^testing.Test) {
+	// Canonical RFC 4251 mpint encoding: 0, 0x09a378..., 0x80 (needs leading 0x00), leading zeros stripped.
+	let z: List[U8] = []
+	let zeroBytes: Slice[U8] = [0u8, 0u8, 0u8]
+	AppendMpintUnsigned(z, zeroBytes)
+	t.Equal(z.Len(), 4)
+	t.Equal(z[3], 0u8)
+
+	let hi: List[U8] = []
+	let msbSet: Slice[U8] = [0u8, 0x80u8, 0x01u8]
+	AppendMpintUnsigned(hi, msbSet)
+	t.Equal(hi.Len(), 7)
+	t.Equal(hi[3], 3u8)
+	t.Equal(hi[4], 0u8)
+	t.Equal(hi[5], 0x80u8)
+	t.Equal(hi[6], 0x01u8)
+
+	// U32 / U64 / String / NameList round-trip across 0/1/7/8/15/16/17B payloads.
+	let lengths: List[I64] = [0, 1, 7, 8, 15, 16, 17]
+	for n in lengths {
+		let payload = List[U8].WithCapacity(n)
+		var i: I64 = 0
+		for i < n {
+			payload.Push((i * 13 + 7) as U8)
+			i += 1
+		}
+		let buf: List[U8] = []
+		AppendU32BE(buf, 0xDEADBEEFu32)
+		AppendU64BE(buf, 0x0123456789ABCDEFu64)
+		AppendSshBytes(buf, payload.AsSlice())
+		let names: List[String] = ["curve25519-sha256", "ssh-ed25519"]
+		AppendNameList(buf, names.AsSlice())
+
+		var r = WireReader.New(buf.AsSlice())
+		t.Equal(MustOk(r.ReadU32()), 0xDEADBEEFu32)
+		t.Equal(MustOk(r.ReadU64()), 0x0123456789ABCDEFu64)
+		let gotBytes = MustOk(r.ReadBytes(1024))
+		t.Equal(gotBytes.Len(), n)
+		let gotNames = MustOk(r.ReadNameList(1024))
+		t.Equal(gotNames.Len(), 2)
+		t.Equal(gotNames[0], "curve25519-sha256")
+		t.Equal(gotNames[1], "ssh-ed25519")
+		match r.ExpectEof() {
+			.Ok(_) => {}
+			.Err(e) => t.Fail(e.ToString())
+		}
+	}
+
+	// Truncation and limit-bomb defense.
+	let short3: Slice[U8] = [0u8, 0u8, 1u8]
+	match ReadU32BE(short3, 0) {
+		.Ok(_) => t.Fail("expected Protocol error on 3-byte U32")
+		.Err(e) => ExpectSshErrKind(t, e, .Protocol, "truncated U32")
+	}
+	let bomb: List[U8] = []
+	AppendU32BE(bomb, 0x7FFFFFFFu32)
+	var rb = WireReader.New(bomb.AsSlice())
+	match rb.ReadBytes(4096) {
+		.Ok(_) => t.Fail("expected LimitExceeded on huge string length")
+		.Err(e) => ExpectSshErrKind(t, e, .LimitExceeded, "string bomb")
+	}
+}
+
+fun ExerciseAeadSuite(t: ^testing.Test, suite: CipherSuite) {
+	let keyLen = suite.KeyLen()
+	let ivLen = suite.IvLen()
+	let key = List[U8].WithCapacity(keyLen)
+	var i: I64 = 0
+	for i < keyLen {
+		key.Push((0xA5u32 ^ i as U32 * 17u32) as U8)
+		i += 1
+	}
+	let iv = List[U8].WithCapacity(ivLen)
+	i = 0
+	for i < ivLen {
+		iv.Push((0x3Cu32 + i as U32) as U8)
+		i += 1
+	}
+
+	var tx = SshTransport.New()
+	var rx = SshTransport.New()
+	tx.ActivateSendCipher(MustOk(SshAead.New(suite, key.AsSlice(), iv.AsSlice())))
+	rx.ActivateRecvCipher(MustOk(SshAead.New(suite, key.AsSlice(), iv.AsSlice())))
+
+	// Boundary lengths: 1, 7, 8, 15, 16, 17, 63, 64, 65, 257, 1024 bytes.
+	let lengths: List[I64] = [1, 7, 8, 15, 16, 17, 63, 64, 65, 257, 1024]
+	for n in lengths {
+		let msg = List[U8].WithCapacity(n)
+		var j: I64 = 0
+		for j < n {
+			msg.Push((j * 31 + n & 0xFF) as U8)
+			j += 1
+		}
+		let wire = MustOk(tx.EncodePacket(msg.AsSlice()))
+		let expectedLen = MustOk(rx.PeekWireFrameLength(wire.AsSlice()))
+		t.Equal(expectedLen, wire.Len(), suite.WireName() + " frame len mismatch")
+		let plain = MustOk(rx.DecodePacket(wire.AsSlice()))
+		t.Equal(plain.Len(), n, suite.WireName() + " decrypted len mismatch")
+		t.Assert(crypto.ConstantTimeEq(plain.AsSlice(), msg.AsSlice()), suite.WireName() + " payload mismatch")
+	}
+
+	// Adversarial: flip 1 bit in authentication tag -> MUST fail with CryptoError.
+	let sample: Slice[U8] = [
+		SSH_MSG_CHANNEL_DATA, 0u8, 0u8, 0u8, 1u8, 0u8, 0u8, 0u8, 2u8, b'o', b'k',
+	]
+	let wireGood = MustOk(tx.EncodePacket(sample))
+	let badTag = List[U8].WithCapacity(wireGood.Len())
+	badTag.AppendSlice(wireGood.AsSlice())
+	badTag[badTag.Len() - 1] = badTag[badTag.Len() - 1] ^ 0x01u8
+	match rx.DecodePacket(badTag.AsSlice()) {
+		.Ok(_) => t.Fail(suite.WireName() + ": accepted tampered tag!")
+		.Err(e) => ExpectSshErrKind(t, e, .CryptoError, suite.WireName() + " tampered tag")
+	}
+
+	// Adversarial: flip 1 bit in ciphertext body -> MUST fail with CryptoError.
+	let badBody = List[U8].WithCapacity(wireGood.Len())
+	badBody.AppendSlice(wireGood.AsSlice())
+	badBody[5] = badBody[5] ^ 0x80u8
+	match rx.DecodePacket(badBody.AsSlice()) {
+		.Ok(_) => t.Fail(suite.WireName() + ": accepted tampered ciphertext!")
+		.Err(e) => ExpectSshErrKind(t, e, .CryptoError, suite.WireName() + " tampered body")
+	}
+
+	// Original untouched packet STILL decodes cleanly (failed auth did not advance recvSeq/IV!).
+	let plainGood = MustOk(rx.DecodePacket(wireGood.AsSlice()))
+	t.Assert(crypto.ConstantTimeEq(plainGood.AsSlice(), sample), suite.WireName() + " recovery after rejected tamper")
+
+	// Zeroize clears cipher state.
+	tx.Zeroize()
+	rx.Zeroize()
+}
+
+@Test
+fun TestAeadAes256GcmAndChaCha20Poly1305(t: ^testing.Test) {
+	ExerciseAeadSuite(t, .Aes256Gcm)
+	ExerciseAeadSuite(t, .ChaCha20Poly1305)
+}
+
+@Test
+fun TestKnownHostsFailClosedSecurity(t: ^testing.Test) {
+	let seed1: Array[U8, 32] = [
+		1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8, 16u8, 17u8,
+		18u8, 19u8, 20u8, 21u8, 22u8, 23u8, 24u8, 25u8, 26u8, 27u8, 28u8, 29u8, 30u8, 31u8, 32u8,
+	]
+	let seed2: Array[U8, 32] = [
+		32u8, 31u8, 30u8, 29u8, 28u8, 27u8, 26u8, 25u8, 24u8, 23u8, 22u8, 21u8, 20u8, 19u8, 18u8,
+		17u8, 16u8, 15u8, 14u8, 13u8, 12u8, 11u8, 10u8, 9u8, 8u8, 7u8, 6u8, 5u8, 4u8, 3u8, 2u8, 1u8,
+	]
+	let pub1 = crypto.Ed25519PublicKey(seed1)
+	let pub2 = crypto.Ed25519PublicKey(seed2)
+	let blob1 = EncodeEd25519HostKeyBlob(pub1)
+	let blob2 = EncodeEd25519HostKeyBlob(pub2)
+
+	// 1. Empty known_hosts MUST fail-closed with HostKeyUnknown (NEVER blind TOFU).
+	let emptyKh = KnownHosts.Empty()
+	match emptyKh.Verify("example.com", 22u16, "ssh-ed25519", blob1.AsSlice()) {
+		.Ok(_) => t.Fail("empty known_hosts must reject unknown host")
+		.Err(e) => ExpectSshErrKind(t, e, .HostKeyUnknown, "unknown host")
+	}
+
+	// 2. Parse OpenSSH known_hosts text with port 22 and custom port.
+	let line1 = FormatKnownHostsEd25519Line("example.com", 22u16, pub1)
+	let line2 = FormatKnownHostsEd25519Line("127.0.0.1", 2222u16, pub1)
+	let khText = "# comment line\n\n" + line1 + " ops@prod\n" + line2 + "\n"
+	let kh = MustOk(KnownHosts.Parse(khText))
+	t.Equal(kh.Len(), 2)
+
+	// Exact match passes.
+	match kh.Verify("example.com", 22u16, "ssh-ed25519", blob1.AsSlice()) {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("trusted host failed: " + e.ToString())
+	}
+	match kh.Verify("127.0.0.1", 2222u16, "ssh-ed25519", blob1.AsSlice()) {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("trusted custom-port host failed: " + e.ToString())
+	}
+
+	// Changed host key MUST fail-closed with HostKeyMismatch (MITM detection).
+	match kh.Verify("example.com", 22u16, "ssh-ed25519", blob2.AsSlice()) {
+		.Ok(_) => t.Fail("changed host key must be rejected")
+		.Err(e) => ExpectSshErrKind(t, e, .HostKeyMismatch, "MITM key mismatch")
+	}
+
+	// Different port MUST fail-closed with HostKeyUnknown.
+	match kh.Verify("127.0.0.1", 2223u16, "ssh-ed25519", blob1.AsSlice()) {
+		.Ok(_) => t.Fail("unregistered port must be rejected")
+		.Err(e) => ExpectSshErrKind(t, e, .HostKeyUnknown, "wrong port")
+	}
+
+	// SHA-256 fingerprint format check.
+	let fp = HostKeyFingerprintSha256(blob1.AsSlice())
+	t.Assert(fp.StartsWith("SHA256:"), "fingerprint prefix")
+	t.Assert(!fp.EndsWith("="), "fingerprint must omit base64 padding")
+
+	// Malformed / @revoked lines fail-closed.
+	match KnownHosts.Parse("@revoked example.com ssh-ed25519 AAAA") {
+		.Ok(_) => t.Fail("@revoked directive should fail-closed")
+		.Err(e) => ExpectSshErrKind(t, e, .InvalidInput, "revoked marker")
+	}
+}
+
+@Test
+fun TestKexAdversarialSmallOrderAndOversizedPacket(t: ^testing.Test) {
+	// Reject small-order Ed25519 public keys.
+	let smallOrderBlob = EncodeEd25519HostKeyBlob(ED25519_SMALL_ORDER_0)
+	match ParseEd25519PublicKeyBlob(smallOrderBlob.AsSlice()) {
+		.Ok(_) => t.Fail("small-order Ed25519 host key must be rejected")
+		.Err(e) => ExpectSshErrKind(t, e, .KexFailed, "small-order Ed25519")
+	}
+
+	// Reject all-zero X25519 server public key during CompleteClientKex.
+	let hostSeed: Array[U8, 32] = [
+		9u8, 8u8, 7u8, 6u8, 5u8, 4u8, 3u8, 2u8, 1u8, 0u8, 11u8, 12u8, 13u8, 14u8, 15u8, 16u8, 17u8,
+		18u8, 19u8, 20u8, 21u8, 22u8, 23u8, 24u8, 25u8, 26u8, 27u8, 28u8, 29u8, 30u8, 31u8, 32u8,
+	]
+	let hostPub = crypto.Ed25519PublicKey(hostSeed)
+	let hostBlob = EncodeEd25519HostKeyBlob(hostPub)
+	var kh = KnownHosts.Empty()
+	kh.AddEd25519("host.test", 22u16, hostPub)
+
+	let ciphers: List[CipherSuite] = [.Aes256Gcm]
+	let ck = MustOk(BuildDefaultKexInit(ciphers.AsSlice()))
+	let sk = MustOk(BuildDefaultKexInit(ciphers.AsSlice()))
+	let algs = MustOk(NegotiateKex(ck, sk))
+	let ckBytes = EncodeKexInit(ck)
+	let skBytes = EncodeKexInit(sk)
+	var eph = MustOk(EphemeralX25519.Generate())
+	defer {
+		eph.Zeroize()
+	}
+
+	let zeroSig: Array[U8, 64] = Array.Zero()
+	let badReply = KexEcdhReply{
+		hostKeyBlob: hostBlob
+		serverPub: Array.Zero()
+		signatureBlob: EncodeEd25519SignatureBlob(zeroSig)
+	}
+	match CompleteClientKex(
+		"host.test",
+		22u16,
+		kh,
+		algs,
+		DEFAULT_CLIENT_BANNER,
+		"SSH-2.0-Mock",
+		ckBytes.AsSlice(),
+		skBytes.AsSlice(),
+		eph,
+		badReply,
+		.None,
+	) {
+		.Ok(_) => t.Fail("all-zero X25519 server key must be rejected")
+		.Err(e) => ExpectSshErrKind(t, e, .KexFailed, "low-order X25519")
+	}
+
+	// Reject oversized incoming SSH packet bomb.
+	let tr = SshTransport.New()
+	let hugeHdr: List[U8] = []
+	AppendU32BE(hugeHdr, 0x10000000u32)
+	match tr.PeekWireFrameLength(hugeHdr.AsSlice()) {
+		.Ok(_) => t.Fail("oversized SSH packet length must be rejected")
+		.Err(e) => ExpectSshErrKind(t, e, .LimitExceeded, "oversized packet")
+	}
+
+	// Reject malformed version banner.
+	match ValidateVersionBanner("SSH-1.99-Legacy") {
+		.Ok(_) => t.Fail("SSH-1.99 must be rejected")
+		.Err(e) => ExpectSshErrKind(t, e, .Protocol, "SSH-1.99 rejected")
+	}
+}
+
+@Test
+fun TestSftpV3CodecAndPathValidation(t: ^testing.Test) {
+	let attrs = SftpAttrs{
+		flags: SSH_FILEXFER_ATTR_SIZE | SSH_FILEXFER_ATTR_PERMISSIONS
+		size: 4096u64
+		permissions: 0o100644u32
+	}
+	let openPkt = MustOk(EncodeSftpOpen(7u32, "/tmp/demo.txt", SSH_FXF_READ, attrs))
+	let decoded = match MustOk(TryDecodeSftpFrame(openPkt.AsSlice())) {
+		.Some(f) => f
+		.None => {
+			t.Fail("expected complete SFTP frame")
+			return
+		}
+	}
+	t.Equal(decoded.consumed, openPkt.Len())
+	t.Equal(decoded.body[0], SSH_FXP_OPEN)
+
+	// NAME batch round-trip.
+	let entries: List[SftpDirEntry] = [
+		SftpDirEntry{
+			filename: "a.txt"
+			longname: "-rw-r--r-- 1 u g 10 a.txt"
+			attrs: attrs
+		},
+		SftpDirEntry{
+			filename: "b.bin"
+			longname: "-rw-r--r-- 1 u g 20 b.bin"
+			attrs: attrs
+		},
+	]
+	let namePkt = MustOk(EncodeSftpName(42u32, entries.AsSlice()))
+	let nameFrame = match MustOk(TryDecodeSftpFrame(namePkt.AsSlice())) {
+		.Some(f) => f
+		.None => {
+			t.Fail("expected SFTP NAME frame")
+			return
+		}
+	}
+	let got = MustOk(DecodeSftpNameEntries(nameFrame.body.AsSlice(), 42u32))
+	t.Equal(got.Len(), 2)
+	t.Equal(got[0].filename, "a.txt")
+	t.Equal(got[0].attrs.size, 4096u64)
+	t.Equal(got[1].filename, "b.bin")
+
+	// NUL byte in SFTP path rejected.
+	match ValidateSftpPath("/etc/\0passwd") {
+		.Ok(_) => t.Fail("NUL in SFTP path must be rejected")
+		.Err(e) => ExpectSshErrKind(t, e, .InvalidInput, "NUL path")
+	}
+}

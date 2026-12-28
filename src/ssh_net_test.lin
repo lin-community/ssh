@@ -1,0 +1,843 @@
+//! End-to-end loopback tests against a deterministic in-process pure-Lin Mock SSH-2 + SFTP v3 Server.
+//!
+//! Exercises:
+//! - Full SSH-2 handshake (`SSH-2.0` banner -> `KEXINIT` -> `curve25519-sha256` -> `NEWKEYS`)
+//! - Mandatory Fail-Closed `known_hosts` verification (trusted, unknown host rejected, MITM key mismatch rejected)
+//! - Both `aes256-gcm@openssh.com` and `chacha20-poly1305@openssh.com` transport ciphers
+//! - Both `ssh-ed25519` publickey auth and `password` auth
+//! - Multiplexed `session` channel `Exec` / `ExecWithEnv` (stdout, stderr, exit-status)
+//! - SFTP v3 `WriteFile` (including multi-chunk 48 KiB), `ReadFile`, `Stat`, `ReadDir`, `Mkdir`, `Remove`
+//! - Adversarial in-flight AEAD tag tampering -> Fail-Closed `CryptoError`
+
+@file:When(BuildTarget.IS_TEST && BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+
+import std.crypto
+import std.net
+import std.testing
+
+struct MockServerConfig {
+	hostSeed: Array[U8, 32]
+	cipher: CipherSuite
+	expectedUser: String
+	expectedPassword: String
+	expectedClientPub: Array[U8, 32]
+	corruptTagOnAuth: Bool = false
+}
+
+struct MockConn {
+	stream: net.TcpStream
+	transport: SshTransport
+	recvBuf: List[U8]
+	recvPos: I64
+}
+
+def MockConn {
+	fun New(stream: net.TcpStream) -> MockConn {
+		MockConn{
+			stream: stream
+			transport: SshTransport.New()
+			recvBuf: List[U8].WithCapacity(8192)
+			recvPos: 0
+		}
+	}
+
+	fun WriteAll(var self, data: Slice[U8]) -> Bool {
+		var off: I64 = 0
+		for off < data.Len() {
+			match self.stream.Write(data[off..data.Len()]) {
+				.Ok(k) => {
+					if k <= 0 {
+						return false
+					}
+					off += k
+				}
+				.Err(_) => return false
+			}
+		}
+		true
+	}
+
+	fun Fill(var self, minAvail: I64) -> Bool {
+		if self.recvPos > 0 && self.recvPos == self.recvBuf.Len() {
+			self.recvBuf.Clear()
+			self.recvPos = 0
+		}
+		for self.recvBuf.Len() - self.recvPos < minAvail {
+			let chunk = List[U8].WithCapacity(4096)
+			match self.stream.Read(chunk, 4096) {
+				.Ok(k) => {
+					if k <= 0 {
+						return false
+					}
+					self.recvBuf.AppendSlice(chunk.AsSlice()[0..k])
+				}
+				.Err(_) => return false
+			}
+		}
+		true
+	}
+
+	fun ReadBanner(var self) -> ?String {
+		var lineEnd: I64 = -1
+		for lineEnd < 0 {
+			var i = self.recvPos
+			for i < self.recvBuf.Len() {
+				if self.recvBuf[i] == b'\n' {
+					lineEnd = i
+					break
+				}
+				i += 1
+			}
+			if lineEnd < 0 {
+				if !self.Fill(self.recvBuf.Len() - self.recvPos + 1) {
+					return .None
+				}
+			}
+		}
+		var end = lineEnd
+		if end > self.recvPos && self.recvBuf[end - 1] == b'\r' {
+			end -= 1
+		}
+		let line = String.FromBytes(self.recvBuf.AsSlice()[self.recvPos..end])
+		self.recvPos = lineEnd + 1
+		.Some(line)
+	}
+
+	fun SendPacket(var self, payload: Slice[U8]) -> Bool {
+		match self.transport.EncodePacket(payload) {
+			.Ok(wire) => self.WriteAll(wire.AsSlice())
+			.Err(_) => false
+		}
+	}
+
+	fun RecvPacket(var self) -> ?List[U8] {
+		if !self.Fill(4) {
+			return .None
+		}
+		let hdr = self.recvBuf.AsSlice()[self.recvPos..self.recvPos + 4]
+		let frameLen = match self.transport.PeekWireFrameLength(hdr) {
+			.Ok(n) => n
+			.Err(_) => return .None
+		}
+		if !self.Fill(frameLen) {
+			return .None
+		}
+		let frame = self.recvBuf.AsSlice()[self.recvPos..self.recvPos + frameLen]
+		let payload = match self.transport.DecodePacket(frame) {
+			.Ok(p) => p
+			.Err(_) => return .None
+		}
+		self.recvPos += frameLen
+		.Some(payload)
+	}
+}
+
+fun RunMockSshServerOnce(listener: net.TcpListener, cfg: MockServerConfig) {
+	let stream = match listener.Accept() {
+		.Ok(s) => s
+		.Err(_) => return
+	}
+	var conn = MockConn.New(stream)
+	defer {
+		conn.transport.Zeroize()
+		conn.stream.Close()
+	}
+
+	let serverBanner = "SSH-2.0-LinMockSsh_0.1"
+	if !conn.WriteAll((serverBanner + "\r\n").Bytes()) {
+		return
+	}
+	let clientBanner = match conn.ReadBanner() {
+		.Some(b) => b
+		.None => return
+	}
+
+	let ciphers: List[CipherSuite] = [cfg.cipher]
+	let serverKex = match BuildDefaultKexInit(ciphers.AsSlice()) {
+		.Ok(k) => k
+		.Err(_) => return
+	}
+	let serverKexPayload = EncodeKexInit(serverKex)
+	if !conn.SendPacket(serverKexPayload.AsSlice()) {
+		return
+	}
+	let clientKexPayload = match conn.RecvPacket() {
+		.Some(p) => p
+		.None => return
+	}
+	let clientKex = match DecodeKexInit(clientKexPayload.AsSlice()) {
+		.Ok(k) => k
+		.Err(_) => return
+	}
+	let algs = match NegotiateKex(clientKex, serverKex) {
+		.Ok(a) => a
+		.Err(_) => return
+	}
+
+	let ecdhInit = match conn.RecvPacket() {
+		.Some(p) => p
+		.None => return
+	}
+	let clientPub = match DecodeKexEcdhInit(ecdhInit.AsSlice()) {
+		.Ok(pk) => pk
+		.Err(_) => return
+	}
+	var srvEph = match EphemeralX25519.Generate() {
+		.Ok(e) => e
+		.Err(_) => return
+	}
+	defer {
+		srvEph.Zeroize()
+	}
+	let shared = match crypto.X25519(srvEph.scalar, clientPub) {
+		.Ok(k) => k
+		.Err(_) => return
+	}
+	defer {
+		crypto.Zeroize(shared.AsSlice())
+	}
+
+	let hostPub = crypto.Ed25519PublicKey(cfg.hostSeed)
+	let hostBlob = EncodeEd25519HostKeyBlob(hostPub)
+	let exchangeHash = ComputeExchangeHash(
+		clientBanner,
+		serverBanner,
+		clientKexPayload.AsSlice(),
+		serverKexPayload.AsSlice(),
+		hostBlob.AsSlice(),
+		clientPub,
+		srvEph.publicKey,
+		shared,
+	)
+	let sig = crypto.Ed25519SignWithPublicKey(cfg.hostSeed, hostPub, exchangeHash.AsSlice())
+	let sigBlob = EncodeEd25519SignatureBlob(sig)
+	let reply = EncodeKexEcdhReply(hostBlob.AsSlice(), srvEph.publicKey, sigBlob.AsSlice())
+	if !conn.SendPacket(reply.AsSlice()) {
+		return
+	}
+
+	let newKeys: Slice[U8] = [SSH_MSG_NEWKEYS]
+	if !conn.SendPacket(newKeys) {
+		return
+	}
+	// Receive client NEWKEYS before activating recv cipher.
+	let clientNk = match conn.RecvPacket() {
+		.Some(p) => p
+		.None => return
+	}
+	if clientNk.Len() != 1 || clientNk[0] != SSH_MSG_NEWKEYS {
+		return
+	}
+
+	let ivC2s = DeriveKeyMaterial(shared, exchangeHash, b'A', exchangeHash, algs.cipherC2s.IvLen())
+	let ivS2c = DeriveKeyMaterial(shared, exchangeHash, b'B', exchangeHash, algs.cipherS2c.IvLen())
+	let keyC2s = DeriveKeyMaterial(shared, exchangeHash, b'C', exchangeHash, algs.cipherC2s.KeyLen())
+	let keyS2c = DeriveKeyMaterial(shared, exchangeHash, b'D', exchangeHash, algs.cipherS2c.KeyLen())
+	defer {
+		crypto.Zeroize(ivC2s.AsSlice())
+		crypto.Zeroize(ivS2c.AsSlice())
+		crypto.Zeroize(keyC2s.AsSlice())
+		crypto.Zeroize(keyS2c.AsSlice())
+	}
+	let recvCipher = match SshAead.New(algs.cipherC2s, keyC2s.AsSlice(), ivC2s.AsSlice()) {
+		.Ok(c) => c
+		.Err(_) => return
+	}
+	let sendCipher = match SshAead.New(algs.cipherS2c, keyS2c.AsSlice(), ivS2c.AsSlice()) {
+		.Ok(c) => c
+		.Err(_) => return
+	}
+	conn.transport.ActivateRecvCipher(recvCipher)
+	conn.transport.ActivateSendCipher(sendCipher)
+
+	// Service request -> ssh-userauth.
+	let svcReq = match conn.RecvPacket() {
+		.Some(p) => p
+		.None => return
+	}
+	if svcReq[0] != SSH_MSG_SERVICE_REQUEST {
+		return
+	}
+	let svcAcc = EncodeServiceAccept("ssh-userauth")
+	if cfg.corruptTagOnAuth {
+		let wire = match conn.transport.EncodePacket(svcAcc.AsSlice()) {
+			.Ok(w) => w
+			.Err(_) => return
+		}
+		wire[wire.Len() - 1] = wire[wire.Len() - 1] ^ 0xFFu8
+		_ = conn.WriteAll(wire.AsSlice())
+		return
+	}
+	if !conn.SendPacket(svcAcc.AsSlice()) {
+		return
+	}
+
+	// Authenticate user.
+	let authPkt = match conn.RecvPacket() {
+		.Some(p) => p
+		.None => return
+	}
+	let authReq = match DecodeUserAuthRequest(authPkt.AsSlice()) {
+		.Ok(a) => a
+		.Err(_) => {
+			let fail: List[U8] = [SSH_MSG_USERAUTH_FAILURE]
+			AppendNameList(fail, ["publickey", "password"])
+			fail.Push(0u8)
+			_ = conn.SendPacket(fail.AsSlice())
+			return
+		}
+	}
+	var authOk = false
+	if authReq.username == cfg.expectedUser {
+		if authReq.method == "password" && cfg.expectedPassword.Len() > 0 {
+			authOk = crypto.ConstantTimeEq(authReq.password.Bytes(), cfg.expectedPassword.Bytes())
+		} else if authReq.method == "publickey" && authReq.hasSignature && authReq.keyAlg == "ssh-ed25519" {
+			let expectedBlob = EncodeEd25519HostKeyBlob(cfg.expectedClientPub)
+			if crypto.ConstantTimeEq(authReq.pubKeyBlob.AsSlice(), expectedBlob.AsSlice()) {
+				let sigRes = ParseEd25519SignatureBlob(authReq.sigBlob.AsSlice())
+				match sigRes {
+					.Ok(rawSig) => {
+						let signData = BuildPublicKeySignPayload(
+							exchangeHash,
+							authReq.username,
+							authReq.pubKeyBlob.AsSlice(),
+						)
+						authOk = crypto.Ed25519Verify(cfg.expectedClientPub, signData.AsSlice(), rawSig)
+					}
+					.Err(_) => {}
+				}
+			}
+		}
+	}
+	if !authOk {
+		let fail: List[U8] = [SSH_MSG_USERAUTH_FAILURE]
+		AppendNameList(fail, ["publickey", "password"])
+		fail.Push(0u8)
+		_ = conn.SendPacket(fail.AsSlice())
+		return
+	}
+	let okPkt: Slice[U8] = [SSH_MSG_USERAUTH_SUCCESS]
+	if !conn.SendPacket(okPkt) {
+		return
+	}
+
+	// In-memory virtual filesystem for SFTP v3 tests.
+	let files: Map[String, List[U8]] = Map[String, List[U8]].New()
+	let dirs: Map[String, Bool] = Map[String, Bool].New()
+	dirs.Set("/", true)
+	let envVars: Map[String, String] = Map[String, String].New()
+	var sftpChannelLocal: U32 = 999999u32
+	var sftpChannelRemote: U32 = 0u32
+	var sftpRx: List[U8] = []
+	let openFiles: Map[String, String] = Map[String, String].New()
+	let openDirDone: Map[String, Bool] = Map[String, Bool].New()
+	var nextHandle: I64 = 1
+
+	for {
+		let pkt = match conn.RecvPacket() {
+			.Some(p) => p
+			.None => return
+		}
+		let mt = pkt[0]
+		if mt == SSH_MSG_CHANNEL_OPEN {
+			let openMsg = match DecodeChannelOpen(pkt.AsSlice()) {
+				.Ok(m) => m
+				.Err(_) => return
+			}
+			let conf = EncodeChannelOpenConfirmation(
+				openMsg.senderChannel,
+				openMsg.senderChannel + 100u32,
+				1048576u32,
+				32768u32,
+			)
+			if !conn.SendPacket(conf.AsSlice()) {
+				return
+			}
+		} else if mt == SSH_MSG_CHANNEL_REQUEST {
+			var r = WireReader.New(pkt.AsSlice())
+			_ = MustOk(r.ReadU8())
+			let recip = MustOk(r.ReadU32())
+			let clientChan = recip - 100u32
+			let reqType = MustOk(r.ReadString(64))
+			let wantReply = MustOk(r.ReadBool())
+			if reqType == "env" {
+				let k = MustOk(r.ReadString(256))
+				let v = MustOk(r.ReadString(1024))
+				envVars.Set(k, v)
+				if wantReply {
+					_ = conn.SendPacket(EncodeChannelSuccess(clientChan).AsSlice())
+				}
+			} else if reqType == "exec" {
+				let cmd = MustOk(r.ReadString(1024))
+				if wantReply {
+					_ = conn.SendPacket(EncodeChannelSuccess(clientChan).AsSlice())
+				}
+				if cmd == "echo-env" {
+					let val = envVars.Get("LIN_MODE") ?? "missing"
+					let outMsg = "stdout:" + val + "\n"
+					let errMsg = "stderr:ok\n"
+					_ = conn.SendPacket(EncodeChannelData(clientChan, outMsg.Bytes()).AsSlice())
+					_ = conn.SendPacket(EncodeChannelExtendedData(clientChan, SSH_EXTENDED_DATA_STDERR, errMsg.Bytes()).AsSlice())
+					_ = conn.SendPacket(EncodeChannelExitStatus(clientChan, 0u32).AsSlice())
+				} else {
+					let outMsg = "ran:" + cmd
+					let errMsg = "warn:" + cmd
+					_ = conn.SendPacket(EncodeChannelData(clientChan, outMsg.Bytes()).AsSlice())
+					_ = conn.SendPacket(EncodeChannelExtendedData(clientChan, SSH_EXTENDED_DATA_STDERR, errMsg.Bytes()).AsSlice())
+					_ = conn.SendPacket(EncodeChannelExitStatus(clientChan, 7u32).AsSlice())
+				}
+				_ = conn.SendPacket(EncodeChannelEof(clientChan).AsSlice())
+				_ = conn.SendPacket(EncodeChannelClose(clientChan).AsSlice())
+			} else if reqType == "subsystem" {
+				let sub = MustOk(r.ReadString(64))
+				if sub == "sftp" {
+					sftpChannelLocal = recip
+					sftpChannelRemote = clientChan
+					if wantReply {
+						_ = conn.SendPacket(EncodeChannelSuccess(clientChan).AsSlice())
+					}
+				} else if wantReply {
+					_ = conn.SendPacket(EncodeChannelFailure(clientChan).AsSlice())
+				}
+			}
+		} else if mt == SSH_MSG_CHANNEL_DATA {
+			var r = WireReader.New(pkt.AsSlice())
+			_ = MustOk(r.ReadU8())
+			let recip = MustOk(r.ReadU32())
+			let data = MustOk(r.ReadBytes(MAX_SSH_PACKET_BYTES))
+			if recip == sftpChannelLocal {
+				sftpRx.AppendSlice(data)
+				for {
+					let frameOpt = match TryDecodeSftpFrame(sftpRx.AsSlice()) {
+						.Ok(f) => f
+						.Err(_) => return
+					}
+					let frame = match frameOpt {
+						.Some(f) => f
+						.None => break
+					}
+					let rem = sftpRx.Len() - frame.consumed
+					let nextBuf = List[U8].WithCapacity(if rem > 0 { rem } else { 64 })
+					if rem > 0 {
+						nextBuf.AppendSlice(sftpRx.AsSlice()[frame.consumed..sftpRx.Len()])
+					}
+					sftpRx = nextBuf
+
+					var sr = WireReader.New(frame.body.AsSlice())
+					let stype = MustOk(sr.ReadU8())
+					let respWire: List[U8] = if stype == SSH_FXP_INIT {
+						EncodeSftpVersion(SFTP_VERSION_3)
+					} else if stype == SSH_FXP_OPEN {
+						let reqId = MustOk(sr.ReadU32())
+						let p = MustOk(sr.ReadString(4096))
+						let pflags = MustOk(sr.ReadU32())
+						if (pflags & SSH_FXF_CREAT) != 0u32 {
+							if (pflags & SSH_FXF_TRUNC) != 0u32 || !files.Has(p) {
+								let empty: List[U8] = []
+								files.Set(p, empty)
+							}
+						}
+						if !files.Has(p) {
+							MustOk(EncodeSftpStatus(reqId, SSH_FX_NO_SUCH_FILE, "no such file"))
+						} else {
+							let hid = "h" + nextHandle.ToString()
+							nextHandle += 1
+							openFiles.Set(hid, p)
+							MustOk(EncodeSftpHandle(reqId, hid.Bytes()))
+						}
+					} else if stype == SSH_FXP_WRITE {
+						let reqId = MustOk(sr.ReadU32())
+						let h = MustOk(sr.ReadString(256))
+						let offset = MustOk(sr.ReadU64()) as I64
+						let chunk = MustOk(sr.ReadBytes(MAX_SFTP_PACKET_BYTES))
+						match openFiles.Get(h) {
+							.Some(p) => {
+								let cur = files.Get(p) ?? []
+								for cur.Len() < offset {
+									cur.Push(0u8)
+								}
+								var ci: I64 = 0
+								for ci < chunk.Len() {
+									if offset + ci < cur.Len() {
+										cur[offset + ci] = chunk[ci]
+									} else {
+										cur.Push(chunk[ci])
+									}
+									ci += 1
+								}
+								files.Set(p, cur)
+								MustOk(EncodeSftpStatus(reqId, SSH_FX_OK, "ok"))
+							}
+							.None => MustOk(EncodeSftpStatus(reqId, SSH_FX_FAILURE, "bad handle"))
+						}
+					} else if stype == SSH_FXP_READ {
+						let reqId = MustOk(sr.ReadU32())
+						let h = MustOk(sr.ReadString(256))
+						let offset = MustOk(sr.ReadU64()) as I64
+						let reqLen = MustOk(sr.ReadU32()) as I64
+						match openFiles.Get(h) {
+							.Some(p) => {
+								let cur = files.Get(p) ?? []
+								if offset >= cur.Len() {
+									MustOk(EncodeSftpStatus(reqId, SSH_FX_EOF, "eof"))
+								} else {
+									let avail = cur.Len() - offset
+									let take = if avail < reqLen { avail } else { reqLen }
+									MustOk(EncodeSftpData(reqId, cur.AsSlice()[offset..offset + take]))
+								}
+							}
+							.None => MustOk(EncodeSftpStatus(reqId, SSH_FX_FAILURE, "bad handle"))
+						}
+					} else if stype == SSH_FXP_CLOSE {
+						let reqId = MustOk(sr.ReadU32())
+						let h = MustOk(sr.ReadString(256))
+						_ = openFiles.Delete(h)
+						_ = openDirDone.Delete(h)
+						MustOk(EncodeSftpStatus(reqId, SSH_FX_OK, "ok"))
+					} else if stype == SSH_FXP_STAT {
+						let reqId = MustOk(sr.ReadU32())
+						let p = MustOk(sr.ReadString(4096))
+						match files.Get(p) {
+							.Some(data) => {
+								let a = SftpAttrs{
+									flags: SSH_FILEXFER_ATTR_SIZE | SSH_FILEXFER_ATTR_PERMISSIONS
+									size: data.Len() as U64
+									permissions: 0o100644u32
+								}
+								MustOk(EncodeSftpAttrsResp(reqId, a))
+							}
+							.None => MustOk(EncodeSftpStatus(reqId, SSH_FX_NO_SUCH_FILE, "not found"))
+						}
+					} else if stype == SSH_FXP_OPENDIR {
+						let reqId = MustOk(sr.ReadU32())
+						_ = MustOk(sr.ReadString(4096))
+						let hid = "d" + nextHandle.ToString()
+						nextHandle += 1
+						openDirDone.Set(hid, false)
+						MustOk(EncodeSftpHandle(reqId, hid.Bytes()))
+					} else if stype == SSH_FXP_READDIR {
+						let reqId = MustOk(sr.ReadU32())
+						let h = MustOk(sr.ReadString(256))
+						let done = openDirDone.Get(h) ?? true
+						if done {
+							MustOk(EncodeSftpStatus(reqId, SSH_FX_EOF, "eof"))
+						} else {
+							openDirDone.Set(h, true)
+							let list: List[SftpDirEntry] = []
+							let keys = files.Keys()
+							keys.Sort()
+							var ki: I64 = 0
+							for ki < keys.Len() {
+								let fn = keys[ki]
+								let fdata = files.Get(fn) ?? []
+								list.Push(SftpDirEntry{
+									filename: fn
+									longname: fn
+									attrs: SftpAttrs{ flags: SSH_FILEXFER_ATTR_SIZE; size: fdata.Len() as U64 }
+								})
+								ki += 1
+							}
+							MustOk(EncodeSftpName(reqId, list.AsSlice()))
+						}
+					} else if stype == SSH_FXP_MKDIR {
+						let reqId = MustOk(sr.ReadU32())
+						let p = MustOk(sr.ReadString(4096))
+						dirs.Set(p, true)
+						MustOk(EncodeSftpStatus(reqId, SSH_FX_OK, "ok"))
+					} else if stype == SSH_FXP_REMOVE {
+						let reqId = MustOk(sr.ReadU32())
+						let p = MustOk(sr.ReadString(4096))
+						_ = files.Delete(p)
+						MustOk(EncodeSftpStatus(reqId, SSH_FX_OK, "ok"))
+					} else {
+						let reqId = MustOk(sr.ReadU32())
+						MustOk(EncodeSftpStatus(reqId, SSH_FX_OP_UNSUPPORTED, "unsupported"))
+					}
+					// Send SFTP response back over SSH_MSG_CHANNEL_DATA in <= 32 KiB chunks.
+					var roff: I64 = 0
+					for roff < respWire.Len() {
+						let rem2 = respWire.Len() - roff
+						let chunkLen = if rem2 > 32768 { 32768 } else { rem2 }
+						let chData = EncodeChannelData(sftpChannelRemote, respWire.AsSlice()[roff..roff + chunkLen])
+						if !conn.SendPacket(chData.AsSlice()) {
+							return
+						}
+						roff += chunkLen
+					}
+				}
+			}
+		} else if mt == SSH_MSG_CHANNEL_CLOSE {
+			// Continue accepting additional channels until client closes TCP.
+			continue
+		}
+	}
+}
+
+struct StartedMockServer {
+	port: U16
+	task: Task[Unit]
+}
+
+fun StartMockServer(cfg: MockServerConfig) -> StartedMockServer {
+	let bindAddr = net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)
+	let listener = match net.TcpListener.Listen(bindAddr) {
+		.Ok(l) => l
+		.Err(e) => panic ("mock TcpListener.Listen failed: " + e.ToString())
+	}
+	let port = listener.Port()
+	let srvTask = spawn {
+		RunMockSshServerOnce(listener, cfg)
+		var l = listener
+		l.Close()
+	}
+	StartedMockServer{ port: port; task: srvTask }
+}
+
+@Test
+fun TestEndToEndAes256GcmEd25519ExecAndSftp(t: ^testing.Test) {
+	let hostSeed: Array[U8, 32] = [
+		11u8, 22u8, 33u8, 44u8, 55u8, 66u8, 77u8, 88u8, 99u8, 100u8, 101u8, 102u8, 103u8, 104u8,
+		105u8, 106u8, 107u8, 108u8, 109u8, 110u8, 111u8, 112u8, 113u8, 114u8, 115u8, 116u8, 117u8,
+		118u8, 119u8, 120u8, 121u8, 122u8,
+	]
+	let clientSeed: Array[U8, 32] = [
+		201u8, 202u8, 203u8, 204u8, 205u8, 206u8, 207u8, 208u8, 209u8, 210u8, 211u8, 212u8, 213u8,
+		214u8, 215u8, 216u8, 217u8, 218u8, 219u8, 220u8, 221u8, 222u8, 223u8, 224u8, 225u8, 226u8,
+		227u8, 228u8, 229u8, 230u8, 231u8, 232u8,
+	]
+	let hostPub = crypto.Ed25519PublicKey(hostSeed)
+	let clientPub = crypto.Ed25519PublicKey(clientSeed)
+
+	let srv = StartMockServer(MockServerConfig{
+		hostSeed: hostSeed
+		cipher: .Aes256Gcm
+		expectedUser: "alice"
+		expectedPassword: ""
+		expectedClientPub: clientPub
+	})
+	let port = srv.port
+	let srvTask = srv.task
+
+	var kh = KnownHosts.Empty()
+	kh.AddEd25519("127.0.0.1", port, hostPub)
+
+	var client = MustOk(SshClient.Connect(SshClientConfig{
+		host: "127.0.0.1"
+		port: port
+		username: "alice"
+		auth: .Ed25519(clientSeed)
+		knownHosts: kh
+		preferredCiphers: [.Aes256Gcm]
+	}))
+	t.Equal(client.Negotiated().cipherC2s.WireName(), "aes256-gcm@openssh.com")
+
+	// ExecWithEnv verifies stdout, stderr, exit-status, and env propagation.
+	let env: Map[String, String] = Map[String, String].New()
+	env.Set("LIN_MODE", "fast")
+	let execOut = MustOk(client.ExecWithEnv("echo-env", env))
+	t.Equal(execOut.exitCode, 0u32)
+	t.Equal(execOut.StdoutString(), "stdout:fast\n")
+	t.Equal(execOut.StderrString(), "stderr:ok\n")
+
+	// SFTP v3: Mkdir, WriteFile, Stat, ReadFile, ReadDir, Remove.
+	var sftp = MustOk(client.OpenSftp())
+	MustOk(sftp.Mkdir(var client, "/work"))
+	let content = "hello pure-Lin SFTP v3 over AES-256-GCM!"
+	MustOk(sftp.WriteFile(var client, "/work/hello.txt", content.Bytes()))
+	let st = MustOk(sftp.Stat(var client, "/work/hello.txt"))
+	t.Equal(st.size, content.Len() as U64)
+	let readBack = MustOk(sftp.ReadFile(var client, "/work/hello.txt", 1048576))
+	t.Equal(String.FromBytes(readBack.AsSlice()), content)
+	let dirEntries = MustOk(sftp.ReadDir(var client, "/work"))
+	t.Equal(dirEntries.Len(), 1)
+	t.Equal(dirEntries[0].filename, "/work/hello.txt")
+	MustOk(sftp.Remove(var client, "/work/hello.txt"))
+	sftp.Close(var client)
+
+	client.Close()
+	srvTask.Join()
+}
+
+@Test
+fun TestEndToEndChaCha20Poly1305PasswordExecAndLargeSftp(t: ^testing.Test) {
+	let hostSeed: Array[U8, 32] = [
+		7u8, 14u8, 21u8, 28u8, 35u8, 42u8, 49u8, 56u8, 63u8, 70u8, 77u8, 84u8, 91u8, 98u8, 105u8,
+		112u8, 119u8, 126u8, 133u8, 140u8, 147u8, 154u8, 161u8, 168u8, 175u8, 182u8, 189u8, 196u8,
+		203u8, 210u8, 217u8, 224u8,
+	]
+	let hostPub = crypto.Ed25519PublicKey(hostSeed)
+
+	let srv = StartMockServer(MockServerConfig{
+		hostSeed: hostSeed
+		cipher: .ChaCha20Poly1305
+		expectedUser: "bob"
+		expectedPassword: "correct-horse-battery"
+		expectedClientPub: Array.Zero()
+	})
+	let port = srv.port
+	let srvTask = srv.task
+
+	let khLine = FormatKnownHostsEd25519Line("127.0.0.1", port, hostPub)
+	let kh = MustOk(KnownHosts.Parse(khLine))
+
+	var client = MustOk(SshClient.Connect(SshClientConfig{
+		host: "127.0.0.1"
+		port: port
+		username: "bob"
+		auth: .Password("correct-horse-battery")
+		knownHosts: kh
+		preferredCiphers: [.ChaCha20Poly1305]
+	}))
+	t.Equal(client.Negotiated().cipherC2s.WireName(), "chacha20-poly1305@openssh.com")
+
+	let execOut = MustOk(client.Exec("uname -a"))
+	t.Equal(execOut.exitCode, 7u32)
+	t.Equal(execOut.StdoutString(), "ran:uname -a")
+	t.Equal(execOut.StderrString(), "warn:uname -a")
+
+	// Multi-chunk 48 KiB SFTP transfer (> MAX_SFTP_WRITE_CHUNK / MAX_SFTP_READ_CHUNK).
+	var sftp = MustOk(client.OpenSftp())
+	let bigLen: I64 = 49152
+	let big = List[U8].WithCapacity(bigLen)
+	var i: I64 = 0
+	for i < bigLen {
+		big.Push((i * 37 + 11 & 0xFF) as U8)
+		i += 1
+	}
+	MustOk(sftp.WriteFile(var client, "/big.bin", big.AsSlice()))
+	let gotBig = MustOk(sftp.ReadFile(var client, "/big.bin", 131072))
+	t.Equal(gotBig.Len(), bigLen)
+	t.Assert(crypto.ConstantTimeEq(gotBig.AsSlice(), big.AsSlice()), "48KiB SFTP payload mismatch")
+	sftp.Close(var client)
+
+	client.Close()
+	srvTask.Join()
+}
+
+@Test
+fun TestEndToEndFailClosedAdversarialRejections(t: ^testing.Test) {
+	let hostSeed: Array[U8, 32] = [
+		1u8, 3u8, 5u8, 7u8, 9u8, 11u8, 13u8, 15u8, 17u8, 19u8, 21u8, 23u8, 25u8, 27u8, 29u8, 31u8,
+		33u8, 35u8, 37u8, 39u8, 41u8, 43u8, 45u8, 47u8, 49u8, 51u8, 53u8, 55u8, 57u8, 59u8, 61u8,
+		63u8,
+	]
+	let otherSeed: Array[U8, 32] = [
+		2u8, 4u8, 6u8, 8u8, 10u8, 12u8, 14u8, 16u8, 18u8, 20u8, 22u8, 24u8, 26u8, 28u8, 30u8, 32u8,
+		34u8, 36u8, 38u8, 40u8, 42u8, 44u8, 46u8, 48u8, 50u8, 52u8, 54u8, 56u8, 58u8, 60u8, 62u8,
+		64u8,
+	]
+	let hostPub = crypto.Ed25519PublicKey(hostSeed)
+	let otherPub = crypto.Ed25519PublicKey(otherSeed)
+
+	// 1. Unknown host key (empty known_hosts) -> HostKeyUnknown.
+	let s1 = StartMockServer(MockServerConfig{
+		hostSeed: hostSeed
+		cipher: .Aes256Gcm
+		expectedUser: "u"
+		expectedPassword: "p"
+		expectedClientPub: Array.Zero()
+	})
+	let p1 = s1.port
+	let t1 = s1.task
+	match SshClient.Connect(SshClientConfig{
+		host: "127.0.0.1"
+		port: p1
+		username: "u"
+		auth: .Password("p")
+		knownHosts: KnownHosts.Empty()
+	}) {
+		.Ok(c) => {
+			var mc = c
+			mc.Close()
+			t.Fail("expected HostKeyUnknown")
+		}
+		.Err(e) => t.Equal(e.kind.Name(), "HostKeyUnknown")
+	}
+	t1.Join()
+
+	// 2. Changed host key (MITM) -> HostKeyMismatch.
+	let s2 = StartMockServer(MockServerConfig{
+		hostSeed: hostSeed
+		cipher: .Aes256Gcm
+		expectedUser: "u"
+		expectedPassword: "p"
+		expectedClientPub: Array.Zero()
+	})
+	let p2 = s2.port
+	let t2 = s2.task
+	var khMismatch = KnownHosts.Empty()
+	khMismatch.AddEd25519("127.0.0.1", p2, otherPub)
+	match SshClient.Connect(SshClientConfig{
+		host: "127.0.0.1"
+		port: p2
+		username: "u"
+		auth: .Password("p")
+		knownHosts: khMismatch
+	}) {
+		.Ok(c) => {
+			var mc = c
+			mc.Close()
+			t.Fail("expected HostKeyMismatch")
+		}
+		.Err(e) => t.Equal(e.kind.Name(), "HostKeyMismatch")
+	}
+	t2.Join()
+
+	// 3. In-flight AEAD tag tampering -> CryptoError.
+	let s3 = StartMockServer(MockServerConfig{
+		hostSeed: hostSeed
+		cipher: .ChaCha20Poly1305
+		expectedUser: "u"
+		expectedPassword: "p"
+		expectedClientPub: Array.Zero()
+		corruptTagOnAuth: true
+	})
+	let p3 = s3.port
+	let t3 = s3.task
+	var kh3 = KnownHosts.Empty()
+	kh3.AddEd25519("127.0.0.1", p3, hostPub)
+	match SshClient.Connect(SshClientConfig{
+		host: "127.0.0.1"
+		port: p3
+		username: "u"
+		auth: .Password("p")
+		knownHosts: kh3
+		preferredCiphers: [.ChaCha20Poly1305]
+	}) {
+		.Ok(c) => {
+			var mc = c
+			mc.Close()
+			t.Fail("expected CryptoError on tampered AEAD tag")
+		}
+		.Err(e) => t.Equal(e.kind.Name(), "CryptoError")
+	}
+	t3.Join()
+
+	// 4. Wrong password -> AuthFailed.
+	let s4 = StartMockServer(MockServerConfig{
+		hostSeed: hostSeed
+		cipher: .Aes256Gcm
+		expectedUser: "u"
+		expectedPassword: "real-password"
+		expectedClientPub: Array.Zero()
+	})
+	let p4 = s4.port
+	let t4 = s4.task
+	var kh4 = KnownHosts.Empty()
+	kh4.AddEd25519("127.0.0.1", p4, hostPub)
+	match SshClient.Connect(SshClientConfig{
+		host: "127.0.0.1"
+		port: p4
+		username: "u"
+		auth: .Password("wrong-password")
+		knownHosts: kh4
+	}) {
+		.Ok(c) => {
+			var mc = c
+			mc.Close()
+			t.Fail("expected AuthFailed on wrong password")
+		}
+		.Err(e) => t.Equal(e.kind.Name(), "AuthFailed")
+	}
+	t4.Join()
+}

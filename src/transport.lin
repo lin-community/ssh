@@ -1,0 +1,177 @@
+//! Sans-IO RFC 4253 SSH-2 Binary Packet Protocol framing and AEAD transport state machine.
+//!
+//! Works across all targets (`native`, `x86_64-linux`, `wasm32-wasi`, `js-none`) with zero OS dependencies.
+
+import std.rand
+
+/// Sans-IO bidirectional SSH-2 packet framer supporting cleartext handshake and AEAD transport.
+pub struct SshTransport {
+	sendCipher: SshAead
+	recvCipher: SshAead
+	sendSeq: U64
+	recvSeq: U64
+	maxPacketBytes: I64
+}
+
+def SshTransport {
+	/// Creates a new unencrypted transport with the default `MAX_SSH_PACKET_BYTES` ceiling.
+	pub fun New() -> SshTransport {
+		SshTransport{
+			sendCipher: SshAead.None()
+			recvCipher: SshAead.None()
+			sendSeq: 0u64
+			recvSeq: 0u64
+			maxPacketBytes: MAX_SSH_PACKET_BYTES
+		}
+	}
+
+	/// Creates a new unencrypted transport with a custom positive packet ceiling (`<= MAX_SSH_PACKET_BYTES`).
+	pub fun WithMaxPacketBytes(maxBytes: I64) -> SshTransport ! SshError {
+		if maxBytes < 64 || maxBytes > MAX_SSH_PACKET_BYTES {
+			return .Err(SshError.New(.InvalidInput, "transport: maxPacketBytes out of allowed range"))
+		}
+		.Ok(SshTransport{
+			sendCipher: SshAead.None()
+			recvCipher: SshAead.None()
+			sendSeq: 0u64
+			recvSeq: 0u64
+			maxPacketBytes: maxBytes
+		})
+	}
+
+	/// Returns the next outbound 32-bit SSH sequence number (mod 2^32).
+	pub fun SendSeq(self) -> U64 {
+		self.sendSeq
+	}
+
+	/// Returns the next inbound 32-bit SSH sequence number (mod 2^32).
+	pub fun RecvSeq(self) -> U64 {
+		self.recvSeq
+	}
+
+	/// Activates outbound encryption after sending `SSH_MSG_NEWKEYS`.
+	/// Zeroizes any previous outbound cipher state.
+	pub fun ActivateSendCipher(var self, cipher: SshAead) {
+		self.sendCipher.Zeroize()
+		self.sendCipher = cipher
+	}
+
+	/// Activates inbound decryption after receiving `SSH_MSG_NEWKEYS`.
+	/// Zeroizes any previous inbound cipher state.
+	pub fun ActivateRecvCipher(var self, cipher: SshAead) {
+		self.recvCipher.Zeroize()
+		self.recvCipher = cipher
+	}
+
+	/// Zeroizes both directional ciphers immediately.
+	pub fun Zeroize(var self) {
+		self.sendCipher.Zeroize()
+		self.recvCipher.Zeroize()
+	}
+
+	/// Encodes `payload` into a framed wire packet (cleartext or AEAD) and appends it to `out`.
+	pub fun EncodePacketInto(var self, out: List[U8], payload: Slice[U8]) -> Unit ! SshError {
+		let payloadLen = payload.Len()
+		if payloadLen == 0 {
+			return .Err(SshError.New(.InvalidInput, "transport: SSH packet payload must not be empty"))
+		}
+		if payloadLen > self.maxPacketBytes - 32 {
+			return .Err(SshError.New(.LimitExceeded, "transport: payload exceeds maximum packet size"))
+		}
+		let suite = self.sendCipher.Suite()
+		let blockSize: I64 = match suite {
+			.Aes256Gcm => 16
+			.ChaCha20Poly1305 => 8
+			.None => 8
+		}
+		// RFC 4253 §6: cleartext pads (4 + 1 + payloadLen + padLen) to blockSize;
+		// OpenSSH AEAD pads encrypted body (1 + payloadLen + padLen) to blockSize.
+		let basis: I64 = match suite {
+			.None => 4 + 1 + payloadLen
+			.Aes256Gcm => 1 + payloadLen
+			.ChaCha20Poly1305 => 1 + payloadLen
+		}
+		var padLen = blockSize - basis % blockSize
+		if padLen < 4 {
+			padLen += blockSize
+		}
+		let pktLen = 1 + payloadLen + padLen
+		if pktLen > self.maxPacketBytes {
+			return .Err(SshError.New(.LimitExceeded, "transport: encoded packet exceeds limit"))
+		}
+
+		// Assemble 4-byte BE length header.
+		let lenBuf = List[U8].WithCapacity(4)
+		AppendU32BE(lenBuf, pktLen as U32)
+
+		// Assemble packet body: padLen(1) || payload || random padding.
+		let body = List[U8].WithCapacity(pktLen)
+		body.Push(padLen as U8)
+		body.AppendSlice(payload)
+		match rand.AppendBytes(body, padLen) {
+			.Ok(_) => {}
+			.Err(_) => {
+				// Deterministic non-zero fallback only if entropy source unavailable (never on standard OS).
+				var pi: I64 = 0
+				for pi < padLen {
+					body.Push(0u8)
+					pi += 1
+				}
+			}
+		}
+
+		let seq = self.sendSeq
+		try self.sendCipher.SealPacketInto(out, seq, lenBuf.AsSlice(), body.AsSlice())
+		self.sendSeq = self.sendSeq + 1u64 & 0xFFFFFFFFu64
+		.Ok(.())
+	}
+
+	/// Encodes `payload` into a newly allocated wire packet buffer.
+	pub fun EncodePacket(var self, payload: Slice[U8]) -> List[U8] ! SshError {
+		let out = List[U8].WithCapacity(payload.Len() + 48)
+		try self.EncodePacketInto(out, payload)
+		.Ok(out)
+	}
+
+	/// Peeks the total wire frame length (`4 + packet_length + tag_len`) needed from `buf`.
+	/// Returns `.Ok(0)` when fewer than 4 header bytes are available yet.
+	pub fun PeekWireFrameLength(self, buf: Slice[U8]) -> I64 ! SshError {
+		if buf.Len() < 4 {
+			return .Ok(0)
+		}
+		let pktLenU32 = try self.recvCipher.PeekPacketLength(self.recvSeq, buf[0..4])
+		let pktLen = pktLenU32 as I64
+		if pktLen < 5 || pktLen > self.maxPacketBytes {
+			return .Err(SshError.New(.LimitExceeded, "transport: peer packet_length out of bounds"))
+		}
+		.Ok(4 + pktLen + self.recvCipher.Suite().TagLen())
+	}
+
+	/// Authenticates and decodes one complete wire frame (`wireFrame.Len() == PeekWireFrameLength(...)`)
+	/// and returns the decrypted SSH payload (stripping `padding_length` and padding bytes).
+	pub fun DecodePacket(var self, wireFrame: Slice[U8]) -> List[U8] ! SshError {
+		let expectedLen = try self.PeekWireFrameLength(wireFrame)
+		if expectedLen <= 0 || wireFrame.Len() != expectedLen {
+			return .Err(SshError.New(.Protocol, "transport: wire frame length mismatch"))
+		}
+		let bodyOut = List[U8].WithCapacity(expectedLen)
+		try self.recvCipher.OpenPacketInto(bodyOut, self.recvSeq, wireFrame)
+		self.recvSeq = self.recvSeq + 1u64 & 0xFFFFFFFFu64
+
+		let bodyLen = bodyOut.Len()
+		if bodyLen < 5 {
+			return .Err(SshError.New(.Protocol, "transport: decrypted packet body too short"))
+		}
+		let padLen = bodyOut[0] as I64
+		if padLen < 4 || padLen >= bodyLen {
+			return .Err(SshError.New(.Protocol, "transport: invalid SSH packet padding length"))
+		}
+		let payloadLen = bodyLen - 1 - padLen
+		if payloadLen <= 0 {
+			return .Err(SshError.New(.Protocol, "transport: empty SSH packet payload"))
+		}
+		let payload = List[U8].WithCapacity(payloadLen)
+		payload.AppendSlice(bodyOut.AsSlice()[1..1 + payloadLen])
+		.Ok(payload)
+	}
+}

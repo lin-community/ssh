@@ -1,0 +1,226 @@
+//! Strict Fail-Closed SSH-2 `known_hosts` host-key verification.
+//!
+//! Security policy:
+//! - Default verification is strictly **Fail-Closed**: unknown hosts return `SshErrorKind.HostKeyUnknown`
+//!   and changed/mismatched host keys return `SshErrorKind.HostKeyMismatch`.
+//! - There is NO blind Trust-On-First-Use (TOFU) bypass.
+//! - Host key blobs are compared using `std.crypto.ConstantTimeEq`.
+
+import std.crypto
+import std.encoding
+import std.strings
+
+/// Encodes a 32-byte Ed25519 public key into the RFC 8709 SSH wire blob:
+/// `string("ssh-ed25519") || string(32-byte pubkey)`.
+pub fun EncodeEd25519HostKeyBlob(pubKey: Array[U8, 32]) -> List[U8] {
+	let out = List[U8].WithCapacity(51)
+	AppendSshString(out, "ssh-ed25519")
+	AppendSshBytes(out, pubKey.AsSlice())
+	out
+}
+
+/// Computes the OpenSSH SHA-256 host key fingerprint (`"SHA256:<unpadded-base64>"`).
+pub fun HostKeyFingerprintSha256(keyBlob: Slice[U8]) -> String {
+	let digest = crypto.Sha256(keyBlob)
+	let b64 = encoding.Base64Encode(digest.AsSlice())
+	// Strip trailing '=' padding to match `ssh-keygen -lf` format.
+	var end = b64.Len()
+	let bs = b64.Bytes()
+	for end > 0 && bs[end - 1] == b'=' {
+		end -= 1
+	}
+	"SHA256:" + b64.Slice(0, end)
+}
+
+/// Formats an OpenSSH canonical host pattern: `"host"` for port 22, or `"[host]:port"` otherwise.
+pub fun FormatHostPattern(host: String, port: U16) -> String {
+	if port == 22u16 {
+		return host
+	}
+	"[" + host + "]:" + port.ToString()
+}
+
+/// Formats a single OpenSSH `known_hosts` line for an `ssh-ed25519` public key.
+pub fun FormatKnownHostsEd25519Line(host: String, port: U16, pubKey: Array[U8, 32]) -> String {
+	let blob = EncodeEd25519HostKeyBlob(pubKey)
+	FormatHostPattern(host, port) + " ssh-ed25519 " + encoding.Base64Encode(blob.AsSlice())
+}
+
+/// Single parsed `known_hosts` record.
+pub struct KnownHostEntry {
+	pub hostPattern: String
+	pub keyType: String
+	pub keyBlob: List[U8]
+}
+
+/// Fail-Closed `known_hosts` verifier.
+pub struct KnownHosts {
+	entries: List[KnownHostEntry]
+}
+
+def KnownHosts {
+	/// Creates an empty `KnownHosts` set (rejects every host until trusted keys are registered).
+	pub fun Empty() -> KnownHosts {
+		KnownHosts{ entries: [] }
+	}
+
+	/// Registers a pinned `ssh-ed25519` host key for `(host, port)`.
+	pub fun AddEd25519(var self, host: String, port: U16, pubKey: Array[U8, 32]) {
+		let blob = EncodeEd25519HostKeyBlob(pubKey)
+		self.entries.Push(KnownHostEntry{
+			hostPattern: FormatHostPattern(host, port)
+			keyType: "ssh-ed25519"
+			keyBlob: blob
+		})
+	}
+
+	/// Registers a pinned raw SSH host key blob (e.g. `ssh-ed25519` wire blob) for `(host, port)`.
+	pub fun AddKeyBlob(var self, host: String, port: U16, keyType: String, keyBlob: Slice[U8]) {
+		let blob = List[U8].WithCapacity(keyBlob.Len())
+		if keyBlob.Len() > 0 {
+			blob.AppendSlice(keyBlob)
+		}
+		self.entries.Push(KnownHostEntry{
+			hostPattern: FormatHostPattern(host, port)
+			keyType: keyType
+			keyBlob: blob
+		})
+	}
+
+	/// Parses OpenSSH `known_hosts` text (one entry per line, `#` comments and blank lines ignored).
+	/// Supports comma-separated host lists (`host1,[host2]:2222 ssh-ed25519 <base64> [comment]`).
+	/// Rejects `@revoked` / `@cert-authority` or malformed lines fail-closed.
+	pub fun Parse(text: String) -> KnownHosts ! SshError {
+		let kh = KnownHosts.Empty()
+		let raw = text.Bytes()
+		let n = raw.Len()
+		var lineStart: I64 = 0
+		for lineStart < n {
+			var lineEnd = lineStart
+			for lineEnd < n && raw[lineEnd] != b'\n' {
+				lineEnd += 1
+			}
+			var trimEnd = lineEnd
+			if trimEnd > lineStart && raw[trimEnd - 1] == b'\r' {
+				trimEnd -= 1
+			}
+			let line = text.Slice(lineStart, trimEnd).Trim()
+			lineStart = if lineEnd < n { lineEnd + 1 } else { n }
+			if line.Len() == 0 || line.StartsWith("#") {
+				continue
+			}
+			if line.StartsWith("@") {
+				return .Err(SshError.New(.InvalidInput, "known_hosts: marker directives (@revoked/@cert-authority) are unsupported"))
+			}
+			let fields = SplitWhitespaceFields(line)
+			if fields.Len() < 3 {
+				return .Err(SshError.New(.InvalidInput, "known_hosts: malformed entry (expected host keytype base64)"))
+			}
+			let hostsField = fields[0]
+			let keyType = fields[1]
+			let keyB64 = fields[2]
+			let decoded = match encoding.Base64Decode(keyB64) {
+				.Ok(b) => b
+				.Err(_) => return .Err(SshError.New(.InvalidInput, "known_hosts: invalid base64 key blob"))
+			}
+			if decoded.Len() == 0 {
+				return .Err(SshError.New(.InvalidInput, "known_hosts: empty key blob"))
+			}
+			let hostPatterns = SplitCommaField(hostsField)
+			if hostPatterns.Len() == 0 {
+				return .Err(SshError.New(.InvalidInput, "known_hosts: empty host pattern"))
+			}
+			var hi: I64 = 0
+			for hi < hostPatterns.Len() {
+				let copyBlob = List[U8].WithCapacity(decoded.Len())
+				copyBlob.AppendSlice(decoded.AsSlice())
+				kh.entries.Push(KnownHostEntry{ hostPattern: hostPatterns[hi]; keyType: keyType; keyBlob: copyBlob })
+				hi += 1
+			}
+		}
+		.Ok(kh)
+	}
+
+	/// Returns the number of loaded host key records.
+	pub fun Len(self) -> I64 {
+		self.entries.Len()
+	}
+
+	/// Verifies `presentedKeyBlob` for `(host, port)` strictly Fail-Closed.
+	///
+	/// - Returns `.Ok(.())` only if at least one entry matches `(host, port)` AND its key blob matches
+	///   `presentedKeyBlob` in constant time.
+	/// - Returns `.Err(.HostKeyMismatch)` if `(host, port)` is known with a different key (MITM protection).
+	/// - Returns `.Err(.HostKeyUnknown)` if `(host, port)` is not present in `known_hosts`.
+	pub fun Verify(self, host: String, port: U16, keyType: String, presentedKeyBlob: Slice[U8]) -> Unit ! SshError {
+		if host.Len() == 0 || presentedKeyBlob.Len() == 0 {
+			return .Err(SshError.New(.InvalidInput, "known_hosts: host and key blob must not be empty"))
+		}
+		let canonical = FormatHostPattern(host, port)
+		var hostSeen = false
+		var matched = false
+		var i: I64 = 0
+		for i < self.entries.Len() {
+			let e = self.entries[i]
+			if e.hostPattern == canonical {
+				hostSeen = true
+				if e.keyType == keyType && crypto.ConstantTimeEq(e.keyBlob.AsSlice(), presentedKeyBlob) {
+					matched = true
+				}
+			}
+			i += 1
+		}
+		if matched {
+			return .Ok(.())
+		}
+		let fp = HostKeyFingerprintSha256(presentedKeyBlob)
+		if hostSeen {
+			return .Err(SshError.New(
+				.HostKeyMismatch,
+				"known_hosts: REMOTE HOST IDENTIFICATION HAS CHANGED for " + canonical + " (" + fp + ")",
+			))
+		}
+		.Err(SshError.New(.HostKeyUnknown, "known_hosts: unknown host " + canonical + " (" + fp + "); refusing fail-closed"))
+	}
+}
+
+fun SplitWhitespaceFields(s: String) -> List[String] {
+	let out: List[String] = []
+	let bs = s.Bytes()
+	let n = bs.Len()
+	var i: I64 = 0
+	for i < n {
+		for i < n && (bs[i] == b' ' || bs[i] == b'\t') {
+			i += 1
+		}
+		let start = i
+		for i < n && bs[i] != b' ' && bs[i] != b'\t' {
+			i += 1
+		}
+		if i > start {
+			out.Push(s.Slice(start, i))
+		}
+	}
+	out
+}
+
+fun SplitCommaField(s: String) -> List[String] {
+	let out: List[String] = []
+	let bs = s.Bytes()
+	let n = bs.Len()
+	var start: I64 = 0
+	var i: I64 = 0
+	for i < n {
+		if bs[i] == b',' {
+			if i > start {
+				out.Push(s.Slice(start, i))
+			}
+			start = i + 1
+		}
+		i += 1
+	}
+	if start < n {
+		out.Push(s.Slice(start, n))
+	}
+	out
+}

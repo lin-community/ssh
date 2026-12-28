@@ -1,0 +1,591 @@
+//! RFC 4253 SSH-2 version banner exchange, `KEXINIT` algorithm negotiation,
+//! `curve25519-sha256` key exchange (RFC 8731), `ssh-ed25519` host-key verification
+//! (RFC 8709) with small-order point rejection, and RFC 4253 §7.2 key derivation.
+
+import std.crypto
+import std.rand
+
+/// Default SSH-2 client identification banner (`SSH-2.0-...`, without trailing CRLF).
+pub const DEFAULT_CLIENT_BANNER: String = "SSH-2.0-LinSSH_0.1"
+
+/// Known 8 small-order Ed25519 compressed point encodings rejected before verification.
+const ED25519_SMALL_ORDER_0: Array[U8, 32] = [
+	0x01u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+	0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+]
+const ED25519_SMALL_ORDER_1: Array[U8, 32] = [
+	0x00u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+	0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+]
+const ED25519_SMALL_ORDER_2: Array[U8, 32] = [
+	0xECu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8,
+	0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8,
+	0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0x7Fu8,
+]
+const ED25519_SMALL_ORDER_3: Array[U8, 32] = [
+	0x26u8, 0xE8u8, 0x95u8, 0x8Fu8, 0xC2u8, 0xB2u8, 0x27u8, 0xB0u8, 0x45u8, 0xC3u8, 0xF4u8, 0x89u8,
+	0xF2u8, 0xEFu8, 0x98u8, 0xF0u8, 0xD5u8, 0xDFu8, 0xACu8, 0x05u8, 0xD3u8, 0xC6u8, 0x33u8, 0x39u8,
+	0xB1u8, 0x38u8, 0x02u8, 0x88u8, 0x6Du8, 0x53u8, 0xFCu8, 0x05u8,
+]
+const ED25519_SMALL_ORDER_4: Array[U8, 32] = [
+	0xC7u8, 0x17u8, 0x6Au8, 0x70u8, 0x3Du8, 0x4Du8, 0xD8u8, 0x4Fu8, 0xBAu8, 0x3Cu8, 0x0Bu8, 0x76u8,
+	0x0Du8, 0x10u8, 0x67u8, 0x0Fu8, 0x2Au8, 0x20u8, 0x53u8, 0xFAu8, 0x2Cu8, 0x39u8, 0xCCu8, 0xC6u8,
+	0x4Eu8, 0xC7u8, 0xFDu8, 0x77u8, 0x92u8, 0xACu8, 0x03u8, 0x7Au8,
+]
+
+/// Returns `true` if `pubKey` is a known small-order Ed25519 point (ignoring the sign bit).
+pub fun IsSmallOrderEd25519Key(pubKey: Array[U8, 32]) -> Bool {
+	var masked = pubKey
+	masked[31] = masked[31] & 0x7Fu8
+	let ms = masked.AsSlice()
+	crypto.ConstantTimeEq(ms, ED25519_SMALL_ORDER_0.AsSlice()) ||
+		crypto.ConstantTimeEq(ms, ED25519_SMALL_ORDER_1.AsSlice()) ||
+		crypto.ConstantTimeEq(ms, ED25519_SMALL_ORDER_2.AsSlice()) ||
+		crypto.ConstantTimeEq(ms, ED25519_SMALL_ORDER_3.AsSlice()) ||
+		crypto.ConstantTimeEq(ms, ED25519_SMALL_ORDER_4.AsSlice())
+}
+
+/// Validates an SSH-2 identification string (without trailing CRLF) per RFC 4253 §4.2.
+pub fun ValidateVersionBanner(banner: String) -> Unit ! SshError {
+	let n = banner.Len()
+	if n < 8 || n > MAX_SSH_BANNER_BYTES - 2 {
+		return .Err(SshError.New(.Protocol, "kex: invalid SSH version banner length"))
+	}
+	if !banner.StartsWith("SSH-2.0-") {
+		return .Err(SshError.New(.Protocol, "kex: unsupported SSH protocol version (requires SSH-2.0-)"))
+	}
+	let bs = banner.Bytes()
+	var i: I64 = 0
+	for i < n {
+		let b = bs[i]
+		if b < 0x20u8 || b == 0x7Fu8 {
+			return .Err(SshError.New(.Protocol, "kex: control byte in SSH version banner"))
+		}
+		i += 1
+	}
+	.Ok(.())
+}
+
+/// Parsed `SSH_MSG_KEXINIT` algorithm proposal.
+pub struct KexInit {
+	pub cookie: Array[U8, 16]
+	pub kexAlgs: List[String]
+	pub hostKeyAlgs: List[String]
+	pub encC2s: List[String]
+	pub encS2c: List[String]
+	pub macC2s: List[String]
+	pub macS2c: List[String]
+	pub compC2s: List[String]
+	pub compS2c: List[String]
+	pub firstKexPacketFollows: Bool
+}
+
+/// Negotiated algorithms resulting from client + server `KEXINIT` exchange.
+pub struct NegotiatedAlgs {
+	pub kexAlg: String
+	pub hostKeyAlg: String
+	pub cipherC2s: CipherSuite
+	pub cipherS2c: CipherSuite
+}
+
+/// Builds the client or server `KEXINIT` proposal for the preferred cipher list.
+pub fun BuildDefaultKexInit(preferredCiphers: Slice[CipherSuite]) -> KexInit ! SshError {
+	let randCookie = match rand.Bytes(16) {
+		.Ok(b) => b
+		.Err(_) => return .Err(SshError.New(.CryptoError, "kex: failed to generate KEXINIT cookie"))
+	}
+	var cookie: Array[U8, 16] = Array.Zero()
+	var i: I64 = 0
+	for i < 16 {
+		cookie[i] = randCookie[i]
+		i += 1
+	}
+	let encs: List[String] = []
+	i = 0
+	for i < preferredCiphers.Len() {
+		let name = preferredCiphers[i].WireName()
+		if name != "none" {
+			encs.Push(name)
+		}
+		i += 1
+	}
+	if encs.Len() == 0 {
+		encs.Push("aes256-gcm@openssh.com")
+		encs.Push("chacha20-poly1305@openssh.com")
+	}
+	let encsCopy: List[String] = []
+	i = 0
+	for i < encs.Len() {
+		encsCopy.Push(encs[i])
+		i += 1
+	}
+	.Ok(KexInit{
+		cookie: cookie
+		kexAlgs: ["curve25519-sha256", "curve25519-sha256@libssh.org"]
+		hostKeyAlgs: ["ssh-ed25519"]
+		encC2s: encs
+		encS2c: encsCopy
+		macC2s: ["hmac-sha2-256"]
+		macS2c: ["hmac-sha2-256"]
+		compC2s: ["none"]
+		compS2c: ["none"]
+		firstKexPacketFollows: false
+	})
+}
+
+/// Encodes `KexInit` into an `SSH_MSG_KEXINIT` payload (starting with byte `20`).
+pub fun EncodeKexInit(k: KexInit) -> List[U8] {
+	let out = List[U8].WithCapacity(256)
+	out.Push(SSH_MSG_KEXINIT)
+	out.AppendSlice(k.cookie.AsSlice())
+	AppendNameList(out, k.kexAlgs.AsSlice())
+	AppendNameList(out, k.hostKeyAlgs.AsSlice())
+	AppendNameList(out, k.encC2s.AsSlice())
+	AppendNameList(out, k.encS2c.AsSlice())
+	AppendNameList(out, k.macC2s.AsSlice())
+	AppendNameList(out, k.macS2c.AsSlice())
+	AppendNameList(out, k.compC2s.AsSlice())
+	AppendNameList(out, k.compS2c.AsSlice())
+	let emptyLangs: List[String] = []
+	AppendNameList(out, emptyLangs.AsSlice())
+	AppendNameList(out, emptyLangs.AsSlice())
+	out.Push(if k.firstKexPacketFollows { 1u8 } else { 0u8 })
+	AppendU32BE(out, 0u32)
+	out
+}
+
+/// Decodes an `SSH_MSG_KEXINIT` payload (starting with byte `20`).
+pub fun DecodeKexInit(payload: Slice[U8]) -> KexInit ! SshError {
+	var r = WireReader.New(payload)
+	let msgType = try r.ReadU8()
+	if msgType != SSH_MSG_KEXINIT {
+		return .Err(SshError.New(.Protocol, "kex: expected SSH_MSG_KEXINIT"))
+	}
+	let cookieSlice = try r.ReadExact(16)
+	var cookie: Array[U8, 16] = Array.Zero()
+	var i: I64 = 0
+	for i < 16 {
+		cookie[i] = cookieSlice[i]
+		i += 1
+	}
+	let kexAlgs = try r.ReadNameList(4096)
+	let hostKeyAlgs = try r.ReadNameList(4096)
+	let encC2s = try r.ReadNameList(4096)
+	let encS2c = try r.ReadNameList(4096)
+	let macC2s = try r.ReadNameList(4096)
+	let macS2c = try r.ReadNameList(4096)
+	let compC2s = try r.ReadNameList(1024)
+	let compS2c = try r.ReadNameList(1024)
+	_ = try r.ReadNameList(1024)
+	_ = try r.ReadNameList(1024)
+	let follows = try r.ReadBool()
+	_ = try r.ReadU32()
+	try r.ExpectEof()
+	.Ok(KexInit{
+		cookie: cookie
+		kexAlgs: kexAlgs
+		hostKeyAlgs: hostKeyAlgs
+		encC2s: encC2s
+		encS2c: encS2c
+		macC2s: macC2s
+		macS2c: macS2c
+		compC2s: compC2s
+		compS2c: compS2c
+		firstKexPacketFollows: follows
+	})
+}
+
+fun FirstCommonAlg(clientList: List[String], serverList: List[String]) -> ?String {
+	var i: I64 = 0
+	for i < clientList.Len() {
+		let c = clientList[i]
+		var j: I64 = 0
+		for j < serverList.Len() {
+			if serverList[j] == c {
+				return .Some(c)
+			}
+			j += 1
+		}
+		i += 1
+	}
+	.None
+}
+
+fun ParseCipherSuiteName(name: String) -> ?CipherSuite {
+	if name == "aes256-gcm@openssh.com" {
+		return .Some(.Aes256Gcm)
+	}
+	if name == "chacha20-poly1305@openssh.com" {
+		return .Some(.ChaCha20Poly1305)
+	}
+	.None
+}
+
+/// Negotiates algorithms between client and server `KEXINIT` per RFC 4253 §7.1.
+pub fun NegotiateKex(client: KexInit, server: KexInit) -> NegotiatedAlgs ! SshError {
+	let kexAlg = match FirstCommonAlg(client.kexAlgs, server.kexAlgs) {
+		.Some(a) => a
+		.None => return .Err(SshError.New(.KexFailed, "kex: no common key exchange algorithm (requires curve25519-sha256)"))
+	}
+	if kexAlg != "curve25519-sha256" && kexAlg != "curve25519-sha256@libssh.org" {
+		return .Err(SshError.New(.KexFailed, "kex: unsupported key exchange algorithm: " + kexAlg))
+	}
+	let hostKeyAlg = match FirstCommonAlg(client.hostKeyAlgs, server.hostKeyAlgs) {
+		.Some(a) => a
+		.None => return .Err(SshError.New(.KexFailed, "kex: no common host key algorithm (requires ssh-ed25519)"))
+	}
+	if hostKeyAlg != "ssh-ed25519" {
+		return .Err(SshError.New(.KexFailed, "kex: unsupported host key algorithm: " + hostKeyAlg))
+	}
+	let encC2sName = match FirstCommonAlg(client.encC2s, server.encC2s) {
+		.Some(a) => a
+		.None => return .Err(SshError.New(.KexFailed, "kex: no common client-to-server AEAD cipher"))
+	}
+	let encS2cName = match FirstCommonAlg(client.encS2c, server.encS2c) {
+		.Some(a) => a
+		.None => return .Err(SshError.New(.KexFailed, "kex: no common server-to-client AEAD cipher"))
+	}
+	let cipherC2s = match ParseCipherSuiteName(encC2sName) {
+		.Some(c) => c
+		.None => return .Err(SshError.New(.KexFailed, "kex: unsupported c2s cipher: " + encC2sName))
+	}
+	let cipherS2c = match ParseCipherSuiteName(encS2cName) {
+		.Some(c) => c
+		.None => return .Err(SshError.New(.KexFailed, "kex: unsupported s2c cipher: " + encS2cName))
+	}
+	match FirstCommonAlg(client.compC2s, server.compC2s) {
+		.Some(c) => {
+			if c != "none" {
+				return .Err(SshError.New(.KexFailed, "kex: unsupported c2s compression"))
+			}
+		}
+		.None => return .Err(SshError.New(.KexFailed, "kex: no common c2s compression"))
+	}
+	match FirstCommonAlg(client.compS2c, server.compS2c) {
+		.Some(c) => {
+			if c != "none" {
+				return .Err(SshError.New(.KexFailed, "kex: unsupported s2c compression"))
+			}
+		}
+		.None => return .Err(SshError.New(.KexFailed, "kex: no common s2c compression"))
+	}
+	.Ok(NegotiatedAlgs{
+		kexAlg: kexAlg
+		hostKeyAlg: hostKeyAlg
+		cipherC2s: cipherC2s
+		cipherS2c: cipherS2c
+	})
+}
+
+/// Encodes `SSH_MSG_KEX_ECDH_INIT` (message 30) containing the 32-byte ephemeral X25519 public key `Q_C`.
+pub fun EncodeKexEcdhInit(clientPub: Array[U8, 32]) -> List[U8] {
+	let out = List[U8].WithCapacity(37)
+	out.Push(SSH_MSG_KEX_ECDH_INIT)
+	AppendSshBytes(out, clientPub.AsSlice())
+	out
+}
+
+/// Decodes `SSH_MSG_KEX_ECDH_INIT` and returns the 32-byte client ephemeral public key `Q_C`.
+pub fun DecodeKexEcdhInit(payload: Slice[U8]) -> Array[U8, 32] ! SshError {
+	var r = WireReader.New(payload)
+	let msgType = try r.ReadU8()
+	if msgType != SSH_MSG_KEX_ECDH_INIT {
+		return .Err(SshError.New(.Protocol, "kex: expected SSH_MSG_KEX_ECDH_INIT"))
+	}
+	let qc = try r.ReadBytes(64)
+	try r.ExpectEof()
+	if qc.Len() != 32 {
+		return .Err(SshError.New(.KexFailed, "kex: client X25519 public key must be 32 bytes"))
+	}
+	var out: Array[U8, 32] = Array.Zero()
+	var i: I64 = 0
+	for i < 32 {
+		out[i] = qc[i]
+		i += 1
+	}
+	.Ok(out)
+}
+
+/// Parsed `SSH_MSG_KEX_ECDH_REPLY` (message 31).
+pub struct KexEcdhReply {
+	pub hostKeyBlob: List[U8]
+	pub serverPub: Array[U8, 32]
+	pub signatureBlob: List[U8]
+}
+
+/// Encodes `SSH_MSG_KEX_ECDH_REPLY` (message 31).
+pub fun EncodeKexEcdhReply(hostKeyBlob: Slice[U8], serverPub: Array[U8, 32], signatureBlob: Slice[U8]) -> List[U8] {
+	let out = List[U8].WithCapacity(1 + 4 + hostKeyBlob.Len() + 4 + 32 + 4 + signatureBlob.Len())
+	out.Push(SSH_MSG_KEX_ECDH_REPLY)
+	AppendSshBytes(out, hostKeyBlob)
+	AppendSshBytes(out, serverPub.AsSlice())
+	AppendSshBytes(out, signatureBlob)
+	out
+}
+
+/// Decodes `SSH_MSG_KEX_ECDH_REPLY` (message 31).
+pub fun DecodeKexEcdhReply(payload: Slice[U8]) -> KexEcdhReply ! SshError {
+	var r = WireReader.New(payload)
+	let msgType = try r.ReadU8()
+	if msgType != SSH_MSG_KEX_ECDH_REPLY {
+		return .Err(SshError.New(.Protocol, "kex: expected SSH_MSG_KEX_ECDH_REPLY"))
+	}
+	let hk = try r.ReadBytes(4096)
+	let qs = try r.ReadBytes(64)
+	let sig = try r.ReadBytes(4096)
+	try r.ExpectEof()
+	if qs.Len() != 32 {
+		return .Err(SshError.New(.KexFailed, "kex: server X25519 public key must be 32 bytes"))
+	}
+	let hkList = List[U8].WithCapacity(hk.Len())
+	if hk.Len() > 0 {
+		hkList.AppendSlice(hk)
+	}
+	var serverPub: Array[U8, 32] = Array.Zero()
+	var i: I64 = 0
+	for i < 32 {
+		serverPub[i] = qs[i]
+		i += 1
+	}
+	let sigList = List[U8].WithCapacity(sig.Len())
+	if sig.Len() > 0 {
+		sigList.AppendSlice(sig)
+	}
+	.Ok(KexEcdhReply{ hostKeyBlob: hkList; serverPub: serverPub; signatureBlob: sigList })
+}
+
+/// Parses an RFC 8709 `ssh-ed25519` public key blob and rejects small-order points.
+pub fun ParseEd25519PublicKeyBlob(blob: Slice[U8]) -> Array[U8, 32] ! SshError {
+	var r = WireReader.New(blob)
+	let alg = try r.ReadString(64)
+	if alg != "ssh-ed25519" {
+		return .Err(SshError.New(.KexFailed, "kex: expected ssh-ed25519 host key blob"))
+	}
+	let rawKey = try r.ReadBytes(64)
+	try r.ExpectEof()
+	if rawKey.Len() != 32 {
+		return .Err(SshError.New(.KexFailed, "kex: ssh-ed25519 public key must be 32 bytes"))
+	}
+	var pubKey: Array[U8, 32] = Array.Zero()
+	var i: I64 = 0
+	for i < 32 {
+		pubKey[i] = rawKey[i]
+		i += 1
+	}
+	if IsSmallOrderEd25519Key(pubKey) {
+		return .Err(SshError.New(.KexFailed, "kex: rejected small-order Ed25519 host key"))
+	}
+	.Ok(pubKey)
+}
+
+/// Encodes an RFC 8709 `ssh-ed25519` signature blob: `string("ssh-ed25519") || string(64B sig)`.
+pub fun EncodeEd25519SignatureBlob(sig: Array[U8, 64]) -> List[U8] {
+	let out = List[U8].WithCapacity(83)
+	AppendSshString(out, "ssh-ed25519")
+	AppendSshBytes(out, sig.AsSlice())
+	out
+}
+
+/// Parses an RFC 8709 `ssh-ed25519` signature blob and returns the raw 64-byte signature.
+pub fun ParseEd25519SignatureBlob(blob: Slice[U8]) -> Array[U8, 64] ! SshError {
+	var r = WireReader.New(blob)
+	let alg = try r.ReadString(64)
+	if alg != "ssh-ed25519" {
+		return .Err(SshError.New(.KexFailed, "kex: expected ssh-ed25519 signature blob"))
+	}
+	let rawSig = try r.ReadBytes(128)
+	try r.ExpectEof()
+	if rawSig.Len() != 64 {
+		return .Err(SshError.New(.KexFailed, "kex: ssh-ed25519 signature must be 64 bytes"))
+	}
+	var sig: Array[U8, 64] = Array.Zero()
+	var i: I64 = 0
+	for i < 64 {
+		sig[i] = rawSig[i]
+		i += 1
+	}
+	.Ok(sig)
+}
+
+/// Computes the RFC 8731 `curve25519-sha256` exchange hash `H`:
+/// `SHA-256(string(V_C) || string(V_S) || string(I_C) || string(I_S) || string(K_S) || string(Q_C) || string(Q_S) || mpint(K))`.
+pub fun ComputeExchangeHash(
+	clientBanner: String,
+	serverBanner: String,
+	clientKexInit: Slice[U8],
+	serverKexInit: Slice[U8],
+	hostKeyBlob: Slice[U8],
+	clientPub: Array[U8, 32],
+	serverPub: Array[U8, 32],
+	sharedSecret: Array[U8, 32],
+) -> Array[U8, 32] {
+	let cap = 64 + clientBanner.Len() + serverBanner.Len() + clientKexInit.Len() + serverKexInit.Len() +
+		hostKeyBlob.Len() + 128
+	let buf = List[U8].WithCapacity(cap)
+	AppendSshString(buf, clientBanner)
+	AppendSshString(buf, serverBanner)
+	AppendSshBytes(buf, clientKexInit)
+	AppendSshBytes(buf, serverKexInit)
+	AppendSshBytes(buf, hostKeyBlob)
+	AppendSshBytes(buf, clientPub.AsSlice())
+	AppendSshBytes(buf, serverPub.AsSlice())
+	AppendMpintUnsigned(buf, sharedSecret.AsSlice())
+	let digest = crypto.Sha256(buf.AsSlice())
+	crypto.Zeroize(buf.AsSlice())
+	digest
+}
+
+/// Derives `neededBytes` of key material per RFC 4253 §7.2:
+/// `K1 = HASH(K || H || X || session_id)`, `Kn = HASH(K || H || K1 || ... || Kn-1)`.
+pub fun DeriveKeyMaterial(
+	sharedSecret: Array[U8, 32],
+	exchangeHash: Array[U8, 32],
+	letter: U8,
+	sessionId: Array[U8, 32],
+	neededBytes: I64,
+) -> List[U8] {
+	let out = List[U8].WithCapacity(neededBytes)
+	if neededBytes <= 0 {
+		return out
+	}
+	let mpintK = List[U8].WithCapacity(37)
+	AppendMpintUnsigned(mpintK, sharedSecret.AsSlice())
+
+	let blockInput = List[U8].WithCapacity(mpintK.Len() + 32 + 1 + 32)
+	blockInput.AppendSlice(mpintK.AsSlice())
+	blockInput.AppendSlice(exchangeHash.AsSlice())
+	blockInput.Push(letter)
+	blockInput.AppendSlice(sessionId.AsSlice())
+	var digest = crypto.Sha256(blockInput.AsSlice())
+	crypto.Zeroize(blockInput.AsSlice())
+
+	let takeFirst = if neededBytes < 32 { neededBytes } else { 32 }
+	out.AppendSlice(digest.AsSlice()[0..takeFirst])
+
+	for out.Len() < neededBytes {
+		let nextIn = List[U8].WithCapacity(mpintK.Len() + 32 + out.Len())
+		nextIn.AppendSlice(mpintK.AsSlice())
+		nextIn.AppendSlice(exchangeHash.AsSlice())
+		nextIn.AppendSlice(out.AsSlice())
+		digest = crypto.Sha256(nextIn.AsSlice())
+		crypto.Zeroize(nextIn.AsSlice())
+		let rem = neededBytes - out.Len()
+		let take = if rem < 32 { rem } else { 32 }
+		out.AppendSlice(digest.AsSlice()[0..take])
+	}
+	crypto.Zeroize(digest.AsSlice())
+	crypto.Zeroize(mpintK.AsSlice())
+	out
+}
+
+/// Derived directional AEAD ciphers and session ID from a completed `curve25519-sha256` exchange.
+pub struct DerivedSessionKeys {
+	pub sessionId: Array[U8, 32]
+	pub exchangeHash: Array[U8, 32]
+	pub c2s: SshAead
+	pub s2c: SshAead
+}
+
+/// Generates a fresh 32-byte random X25519 ephemeral scalar and public key.
+pub struct EphemeralX25519 {
+	pub scalar: Array[U8, 32]
+	pub publicKey: Array[U8, 32]
+}
+
+def EphemeralX25519 {
+	/// Generates a fresh CSPRNG X25519 ephemeral keypair.
+	pub fun Generate() -> EphemeralX25519 ! SshError {
+		let rnd = match rand.Bytes(32) {
+			.Ok(b) => b
+			.Err(_) => return .Err(SshError.New(.CryptoError, "kex: failed to read CSPRNG for X25519 keypair"))
+		}
+		var scalar: Array[U8, 32] = Array.Zero()
+		var i: I64 = 0
+		for i < 32 {
+			scalar[i] = rnd[i]
+			i += 1
+		}
+		crypto.Zeroize(rnd.AsSlice())
+		let pubKey = crypto.X25519Basepoint(scalar)
+		.Ok(EphemeralX25519{ scalar: scalar; publicKey: pubKey })
+	}
+
+	/// Zeroizes the ephemeral private scalar.
+	pub fun Zeroize(var self) {
+		crypto.Zeroize(self.scalar.AsSlice())
+	}
+}
+
+/// Completes client-side `curve25519-sha256` verification and RFC 4253 §7.2 key derivation.
+///
+/// Enforces:
+/// 1. Small-order Ed25519 host key rejection;
+/// 2. Mandatory Fail-Closed `knownHosts.Verify(host, port, "ssh-ed25519", hostKeyBlob)`;
+/// 3. X25519 shared secret computation rejecting low-order/all-zero shared secrets;
+/// 4. Strict `Ed25519Verify` over exchange hash `H`;
+/// 5. Zeroization of shared secret and intermediate derived key buffers.
+pub fun CompleteClientKex(
+	host: String,
+	port: U16,
+	knownHosts: KnownHosts,
+	algs: NegotiatedAlgs,
+	clientBanner: String,
+	serverBanner: String,
+	clientKexInit: Slice[U8],
+	serverKexInit: Slice[U8],
+	ephemeral: EphemeralX25519,
+	reply: KexEcdhReply,
+	existingSessionId: ?Array[U8, 32],
+) -> DerivedSessionKeys ! SshError {
+	// 1. Validate Ed25519 host key structure & reject small-order points.
+	let hostPubKey = try ParseEd25519PublicKeyBlob(reply.hostKeyBlob.AsSlice())
+	// 2. Mandatory Fail-Closed known_hosts verification.
+	try knownHosts.Verify(host, port, "ssh-ed25519", reply.hostKeyBlob.AsSlice())
+	// 3. Parse signature blob.
+	let hostSig = try ParseEd25519SignatureBlob(reply.signatureBlob.AsSlice())
+	// 4. Compute X25519 shared secret K (std.crypto.X25519 rejects all-zero/low-order output).
+	let shared = match crypto.X25519(ephemeral.scalar, reply.serverPub) {
+		.Ok(k) => k
+		.Err(_) => return .Err(SshError.New(.KexFailed, "kex: X25519 rejected low-order peer public key"))
+	}
+	defer {
+		crypto.Zeroize(shared.AsSlice())
+	}
+	// 5. Compute exchange hash H and verify host signature.
+	let exchangeHash = ComputeExchangeHash(
+		clientBanner,
+		serverBanner,
+		clientKexInit,
+		serverKexInit,
+		reply.hostKeyBlob.AsSlice(),
+		ephemeral.publicKey,
+		reply.serverPub,
+		shared,
+	)
+	if !crypto.Ed25519Verify(hostPubKey, exchangeHash.AsSlice(), hostSig) {
+		return .Err(SshError.New(.KexFailed, "kex: server ssh-ed25519 host signature verification failed"))
+	}
+	let sessionId = match existingSessionId {
+		.Some(id) => id
+		.None => exchangeHash
+	}
+	// 6. Derive directional AEAD keys per RFC 4253 §7.2 and zeroize temporary slices.
+	let ivC2s = DeriveKeyMaterial(shared, exchangeHash, b'A', sessionId, algs.cipherC2s.IvLen())
+	let ivS2c = DeriveKeyMaterial(shared, exchangeHash, b'B', sessionId, algs.cipherS2c.IvLen())
+	let keyC2s = DeriveKeyMaterial(shared, exchangeHash, b'C', sessionId, algs.cipherC2s.KeyLen())
+	let keyS2c = DeriveKeyMaterial(shared, exchangeHash, b'D', sessionId, algs.cipherS2c.KeyLen())
+	defer {
+		crypto.Zeroize(ivC2s.AsSlice())
+		crypto.Zeroize(ivS2c.AsSlice())
+		crypto.Zeroize(keyC2s.AsSlice())
+		crypto.Zeroize(keyS2c.AsSlice())
+	}
+	let c2s = try SshAead.New(algs.cipherC2s, keyC2s.AsSlice(), ivC2s.AsSlice())
+	let s2c = try SshAead.New(algs.cipherS2c, keyS2c.AsSlice(), ivS2c.AsSlice())
+	.Ok(DerivedSessionKeys{
+		sessionId: sessionId
+		exchangeHash: exchangeHash
+		c2s: c2s
+		s2c: s2c
+	})
+}

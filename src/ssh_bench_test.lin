@@ -1,0 +1,94 @@
+//! Formal microbenchmarks for SSH-2 AEAD packet framing (`aes256-gcm@openssh.com`,
+//! `chacha20-poly1305@openssh.com`), RFC 4251 wire codec, and SFTP v3 packet codec.
+
+@file:When(BuildTarget.IS_TEST)
+
+import std.testing
+
+fun MakeBenchPayload(n: I64) -> List[U8] {
+	let out = List[U8].WithCapacity(n)
+	var i: I64 = 0
+	for i < n {
+		out.Push((i * 29 + 3 & 0xFF) as U8)
+		i += 1
+	}
+	out
+}
+
+fun BenchAeadRoundTrip(b: ^testing.Bench, suite: CipherSuite, payloadBytes: I64) {
+	let keyLen = suite.KeyLen()
+	let ivLen = suite.IvLen()
+	let key = List[U8].WithCapacity(keyLen)
+	var i: I64 = 0
+	for i < keyLen {
+		key.Push((i + 1) as U8)
+		i += 1
+	}
+	let iv = List[U8].WithCapacity(ivLen)
+	i = 0
+	for i < ivLen {
+		iv.Push((i + 17) as U8)
+		i += 1
+	}
+	var tx0 = SshTransport.New()
+	var rx0 = SshTransport.New()
+	tx0.ActivateSendCipher(MustOk(SshAead.New(suite, key.AsSlice(), iv.AsSlice())))
+	rx0.ActivateRecvCipher(MustOk(SshAead.New(suite, key.AsSlice(), iv.AsSlice())))
+	let tx = box tx0
+	let rx = box rx0
+	let payload = MakeBenchPayload(payloadBytes)
+	b.SetBytes(payloadBytes)
+	b.Iter { =>
+		let wire = MustOk((*tx).EncodePacket(payload.AsSlice()))
+		let dec = MustOk((*rx).DecodePacket(wire.AsSlice()))
+		b.Keep(dec.Len())
+	}
+	(*tx).Zeroize()
+	(*rx).Zeroize()
+}
+
+@Bench
+fun BenchAes256GcmPacket1KB(b: ^testing.Bench) {
+	BenchAeadRoundTrip(b, .Aes256Gcm, 1024)
+}
+
+@Bench
+fun BenchAes256GcmPacket16KB(b: ^testing.Bench) {
+	BenchAeadRoundTrip(b, .Aes256Gcm, 16384)
+}
+
+@Bench
+fun BenchChaCha20Poly1305Packet1KB(b: ^testing.Bench) {
+	BenchAeadRoundTrip(b, .ChaCha20Poly1305, 1024)
+}
+
+@Bench
+fun BenchChaCha20Poly1305Packet16KB(b: ^testing.Bench) {
+	BenchAeadRoundTrip(b, .ChaCha20Poly1305, 16384)
+}
+
+@Bench
+fun BenchWireKexInitRoundTrip(b: ^testing.Bench) {
+	let ciphers: List[CipherSuite] = [.Aes256Gcm, .ChaCha20Poly1305]
+	let ki = MustOk(BuildDefaultKexInit(ciphers.AsSlice()))
+	b.Iter { =>
+		let enc = EncodeKexInit(ki)
+		let dec = MustOk(DecodeKexInit(enc.AsSlice()))
+		b.Keep(dec.kexAlgs.Len())
+	}
+}
+
+@Bench
+fun BenchSftpWriteFrame4KB(b: ^testing.Bench) {
+	let handle: List[U8] = [b'h', b'1', b'2', b'3']
+	let chunk = MakeBenchPayload(4096)
+	b.SetBytes(4096)
+	b.Iter { =>
+		let frame = MustOk(EncodeSftpWrite(1u32, handle.AsSlice(), 0u64, chunk.AsSlice()))
+		let dec = match MustOk(TryDecodeSftpFrame(frame.AsSlice())) {
+			.Some(f) => f.consumed
+			.None => 0
+		}
+		b.Keep(dec)
+	}
+}

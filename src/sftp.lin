@@ -1,0 +1,386 @@
+//! SFTP v3 (`draft-ietf-secsh-filexfer-02`) Sans-IO wire packet codec, file attributes,
+//! and request/response builders and parsers.
+//!
+//! Works across all targets (`native`, `x86_64-linux`, `wasm32-wasi`, `js-none`).
+
+/// SFTP v3 protocol version number.
+pub const SFTP_VERSION_3: U32 = 3u32
+
+/// SFTP v3 packet type numbers.
+pub const SSH_FXP_INIT: U8 = 1u8
+pub const SSH_FXP_VERSION: U8 = 2u8
+pub const SSH_FXP_OPEN: U8 = 3u8
+pub const SSH_FXP_CLOSE: U8 = 4u8
+pub const SSH_FXP_READ: U8 = 5u8
+pub const SSH_FXP_WRITE: U8 = 6u8
+pub const SSH_FXP_LSTAT: U8 = 7u8
+pub const SSH_FXP_FSTAT: U8 = 8u8
+pub const SSH_FXP_OPENDIR: U8 = 11u8
+pub const SSH_FXP_READDIR: U8 = 12u8
+pub const SSH_FXP_REMOVE: U8 = 13u8
+pub const SSH_FXP_MKDIR: U8 = 14u8
+pub const SSH_FXP_RMDIR: U8 = 15u8
+pub const SSH_FXP_STAT: U8 = 17u8
+pub const SSH_FXP_STATUS: U8 = 101u8
+pub const SSH_FXP_HANDLE: U8 = 102u8
+pub const SSH_FXP_DATA: U8 = 103u8
+pub const SSH_FXP_NAME: U8 = 104u8
+pub const SSH_FXP_ATTRS: U8 = 105u8
+
+/// SFTP v3 open flags (`pflags`).
+pub const SSH_FXF_READ: U32 = 0x00000001u32
+pub const SSH_FXF_WRITE: U32 = 0x00000002u32
+pub const SSH_FXF_APPEND: U32 = 0x00000004u32
+pub const SSH_FXF_CREAT: U32 = 0x00000008u32
+pub const SSH_FXF_TRUNC: U32 = 0x00000010u32
+pub const SSH_FXF_EXCL: U32 = 0x00000020u32
+
+/// SFTP v3 status codes.
+pub const SSH_FX_OK: U32 = 0u32
+pub const SSH_FX_EOF: U32 = 1u32
+pub const SSH_FX_NO_SUCH_FILE: U32 = 2u32
+pub const SSH_FX_PERMISSION_DENIED: U32 = 3u32
+pub const SSH_FX_FAILURE: U32 = 4u32
+pub const SSH_FX_BAD_MESSAGE: U32 = 5u32
+pub const SSH_FX_OP_UNSUPPORTED: U32 = 8u32
+
+/// SFTP v3 file attribute flags.
+pub const SSH_FILEXFER_ATTR_SIZE: U32 = 0x00000001u32
+pub const SSH_FILEXFER_ATTR_UIDGID: U32 = 0x00000002u32
+pub const SSH_FILEXFER_ATTR_PERMISSIONS: U32 = 0x00000004u32
+pub const SSH_FILEXFER_ATTR_ACMODTIME: U32 = 0x00000008u32
+pub const SSH_FILEXFER_ATTR_EXTENDED: U32 = 0x80000000u32
+
+/// SFTP v3 file metadata attributes.
+pub struct SftpAttrs {
+	pub flags: U32 = 0u32
+	pub size: U64 = 0u64
+	pub uid: U32 = 0u32
+	pub gid: U32 = 0u32
+	pub permissions: U32 = 0u32
+	pub atime: U32 = 0u32
+	pub mtime: U32 = 0u32
+}
+
+def SftpAttrs {
+	/// Encodes `SftpAttrs` into `buf` per SFTP v3 §5.
+	pub fun EncodeInto(self, buf: List[U8]) {
+		let flags = self.flags & ~SSH_FILEXFER_ATTR_EXTENDED
+		AppendU32BE(buf, flags)
+		if (flags & SSH_FILEXFER_ATTR_SIZE) != 0u32 {
+			AppendU64BE(buf, self.size)
+		}
+		if (flags & SSH_FILEXFER_ATTR_UIDGID) != 0u32 {
+			AppendU32BE(buf, self.uid)
+			AppendU32BE(buf, self.gid)
+		}
+		if (flags & SSH_FILEXFER_ATTR_PERMISSIONS) != 0u32 {
+			AppendU32BE(buf, self.permissions)
+		}
+		if (flags & SSH_FILEXFER_ATTR_ACMODTIME) != 0u32 {
+			AppendU32BE(buf, self.atime)
+			AppendU32BE(buf, self.mtime)
+		}
+	}
+
+	/// Decodes `SftpAttrs` from `r` per SFTP v3 §5.
+	pub fun Decode(var r: WireReader) -> SftpAttrs ! SshError {
+		let flags = try r.ReadU32()
+		var size = 0u64
+		var uid = 0u32
+		var gid = 0u32
+		var perms = 0u32
+		var atime = 0u32
+		var mtime = 0u32
+		if (flags & SSH_FILEXFER_ATTR_SIZE) != 0u32 {
+			size = try r.ReadU64()
+		}
+		if (flags & SSH_FILEXFER_ATTR_UIDGID) != 0u32 {
+			uid = try r.ReadU32()
+			gid = try r.ReadU32()
+		}
+		if (flags & SSH_FILEXFER_ATTR_PERMISSIONS) != 0u32 {
+			perms = try r.ReadU32()
+		}
+		if (flags & SSH_FILEXFER_ATTR_ACMODTIME) != 0u32 {
+			atime = try r.ReadU32()
+			mtime = try r.ReadU32()
+		}
+		if (flags & SSH_FILEXFER_ATTR_EXTENDED) != 0u32 {
+			let extCount = try r.ReadU32()
+			if extCount > 64u32 {
+				return .Err(SshError.New(.LimitExceeded, "sftp: too many extended attributes"))
+			}
+			var i: U32 = 0u32
+			for i < extCount {
+				_ = try r.ReadBytes(1024)
+				_ = try r.ReadBytes(4096)
+				i += 1u32
+			}
+		}
+		.Ok(SftpAttrs{
+			flags: flags
+			size: size
+			uid: uid
+			gid: gid
+			permissions: perms
+			atime: atime
+			mtime: mtime
+		})
+	}
+}
+
+/// Directory entry returned by `SSH_FXP_NAME`.
+pub struct SftpDirEntry {
+	pub filename: String
+	pub longname: String
+	pub attrs: SftpAttrs
+}
+
+/// Validates an SFTP remote path (non-empty, bounded, no NUL bytes).
+pub fun ValidateSftpPath(p: String) -> Unit ! SshError {
+	if p.Len() == 0 || p.Len() > 4096 {
+		return .Err(SshError.New(.InvalidInput, "sftp: path length must be 1..=4096"))
+	}
+	let bs = p.Bytes()
+	var i: I64 = 0
+	for i < bs.Len() {
+		if bs[i] == 0u8 {
+			return .Err(SshError.New(.InvalidInput, "sftp: path must not contain NUL byte"))
+		}
+		i += 1
+	}
+	.Ok(.())
+}
+
+/// Wraps a raw SFTP body (`type(1) || fields...`) with a 4-byte BE length prefix.
+pub fun FrameSftpPacket(body: Slice[U8]) -> List[U8] ! SshError {
+	if body.Len() == 0 || body.Len() > MAX_SFTP_PACKET_BYTES {
+		return .Err(SshError.New(.LimitExceeded, "sftp: packet body length out of bounds"))
+	}
+	let out = List[U8].WithCapacity(4 + body.Len())
+	AppendU32BE(out, body.Len() as U32)
+	out.AppendSlice(body)
+	.Ok(out)
+}
+
+/// Decodes an SFTP packet from `buf` if complete, returning the body slice (excluding the 4-byte length)
+/// and total bytes consumed, or `0` if more bytes are needed.
+pub struct SftpDecodedFrame {
+	pub body: List[U8]
+	pub consumed: I64
+}
+
+/// Attempts to decode one length-prefixed SFTP frame from `buf`.
+pub fun TryDecodeSftpFrame(buf: Slice[U8]) -> ?SftpDecodedFrame ! SshError {
+	if buf.Len() < 4 {
+		return .Ok(.None)
+	}
+	let pktLenU32 = try ReadU32BE(buf, 0)
+	let pktLen = pktLenU32 as I64
+	if pktLen < 1 || pktLen > MAX_SFTP_PACKET_BYTES {
+		return .Err(SshError.New(.LimitExceeded, "sftp: incoming packet length out of bounds"))
+	}
+	if buf.Len() - 4 < pktLen {
+		return .Ok(.None)
+	}
+	let body = List[U8].WithCapacity(pktLen)
+	body.AppendSlice(buf[4..4 + pktLen])
+	.Ok(.Some(SftpDecodedFrame{ body: body; consumed: 4 + pktLen }))
+}
+
+/// Encodes `SSH_FXP_INIT` (version 3).
+pub fun EncodeSftpInit() -> List[U8] {
+	let out = List[U8].WithCapacity(9)
+	AppendU32BE(out, 5u32)
+	out.Push(SSH_FXP_INIT)
+	AppendU32BE(out, SFTP_VERSION_3)
+	out
+}
+
+/// Encodes `SSH_FXP_VERSION` (version 3).
+pub fun EncodeSftpVersion(version: U32) -> List[U8] {
+	let out = List[U8].WithCapacity(9)
+	AppendU32BE(out, 5u32)
+	out.Push(SSH_FXP_VERSION)
+	AppendU32BE(out, version)
+	out
+}
+
+/// Encodes `SSH_FXP_OPEN` request.
+pub fun EncodeSftpOpen(reqId: U32, path: String, pflags: U32, attrs: SftpAttrs) -> List[U8] ! SshError {
+	try ValidateSftpPath(path)
+	let body = List[U8].WithCapacity(32 + path.Len())
+	body.Push(SSH_FXP_OPEN)
+	AppendU32BE(body, reqId)
+	AppendSshString(body, path)
+	AppendU32BE(body, pflags)
+	attrs.EncodeInto(body)
+	FrameSftpPacket(body.AsSlice())
+}
+
+/// Encodes `SSH_FXP_CLOSE` request.
+pub fun EncodeSftpClose(reqId: U32, handle: Slice[U8]) -> List[U8] ! SshError {
+	let body = List[U8].WithCapacity(9 + handle.Len())
+	body.Push(SSH_FXP_CLOSE)
+	AppendU32BE(body, reqId)
+	AppendSshBytes(body, handle)
+	FrameSftpPacket(body.AsSlice())
+}
+
+/// Encodes `SSH_FXP_READ` request.
+pub fun EncodeSftpRead(reqId: U32, handle: Slice[U8], offset: U64, len: U32) -> List[U8] ! SshError {
+	let body = List[U8].WithCapacity(21 + handle.Len())
+	body.Push(SSH_FXP_READ)
+	AppendU32BE(body, reqId)
+	AppendSshBytes(body, handle)
+	AppendU64BE(body, offset)
+	AppendU32BE(body, len)
+	FrameSftpPacket(body.AsSlice())
+}
+
+/// Encodes `SSH_FXP_WRITE` request.
+pub fun EncodeSftpWrite(reqId: U32, handle: Slice[U8], offset: U64, data: Slice[U8]) -> List[U8] ! SshError {
+	let body = List[U8].WithCapacity(21 + handle.Len() + data.Len())
+	body.Push(SSH_FXP_WRITE)
+	AppendU32BE(body, reqId)
+	AppendSshBytes(body, handle)
+	AppendU64BE(body, offset)
+	AppendSshBytes(body, data)
+	FrameSftpPacket(body.AsSlice())
+}
+
+/// Encodes `SSH_FXP_STAT` / `SSH_FXP_LSTAT` / `SSH_FXP_OPENDIR` / `SSH_FXP_REMOVE` / `SSH_FXP_RMDIR`.
+pub fun EncodeSftpPathRequest(pktType: U8, reqId: U32, path: String) -> List[U8] ! SshError {
+	try ValidateSftpPath(path)
+	let body = List[U8].WithCapacity(9 + path.Len())
+	body.Push(pktType)
+	AppendU32BE(body, reqId)
+	AppendSshString(body, path)
+	FrameSftpPacket(body.AsSlice())
+}
+
+/// Encodes `SSH_FXP_MKDIR` request.
+pub fun EncodeSftpMkdir(reqId: U32, path: String, attrs: SftpAttrs) -> List[U8] ! SshError {
+	try ValidateSftpPath(path)
+	let body = List[U8].WithCapacity(24 + path.Len())
+	body.Push(SSH_FXP_MKDIR)
+	AppendU32BE(body, reqId)
+	AppendSshString(body, path)
+	attrs.EncodeInto(body)
+	FrameSftpPacket(body.AsSlice())
+}
+
+/// Encodes `SSH_FXP_READDIR` request.
+pub fun EncodeSftpReadDir(reqId: U32, handle: Slice[U8]) -> List[U8] ! SshError {
+	let body = List[U8].WithCapacity(9 + handle.Len())
+	body.Push(SSH_FXP_READDIR)
+	AppendU32BE(body, reqId)
+	AppendSshBytes(body, handle)
+	FrameSftpPacket(body.AsSlice())
+}
+
+/// Encodes `SSH_FXP_STATUS` response.
+pub fun EncodeSftpStatus(reqId: U32, code: U32, message: String) -> List[U8] ! SshError {
+	let body = List[U8].WithCapacity(20 + message.Len())
+	body.Push(SSH_FXP_STATUS)
+	AppendU32BE(body, reqId)
+	AppendU32BE(body, code)
+	AppendSshString(body, message)
+	AppendSshString(body, "en")
+	FrameSftpPacket(body.AsSlice())
+}
+
+/// Encodes `SSH_FXP_HANDLE` response.
+pub fun EncodeSftpHandle(reqId: U32, handle: Slice[U8]) -> List[U8] ! SshError {
+	let body = List[U8].WithCapacity(9 + handle.Len())
+	body.Push(SSH_FXP_HANDLE)
+	AppendU32BE(body, reqId)
+	AppendSshBytes(body, handle)
+	FrameSftpPacket(body.AsSlice())
+}
+
+/// Encodes `SSH_FXP_DATA` response.
+pub fun EncodeSftpData(reqId: U32, data: Slice[U8]) -> List[U8] ! SshError {
+	let body = List[U8].WithCapacity(9 + data.Len())
+	body.Push(SSH_FXP_DATA)
+	AppendU32BE(body, reqId)
+	AppendSshBytes(body, data)
+	FrameSftpPacket(body.AsSlice())
+}
+
+/// Encodes `SSH_FXP_ATTRS` response.
+pub fun EncodeSftpAttrsResp(reqId: U32, attrs: SftpAttrs) -> List[U8] ! SshError {
+	let body = List[U8].WithCapacity(40)
+	body.Push(SSH_FXP_ATTRS)
+	AppendU32BE(body, reqId)
+	attrs.EncodeInto(body)
+	FrameSftpPacket(body.AsSlice())
+}
+
+/// Encodes `SSH_FXP_NAME` response.
+pub fun EncodeSftpName(reqId: U32, entries: Slice[SftpDirEntry]) -> List[U8] ! SshError {
+	let body = List[U8].WithCapacity(16 + entries.Len() * 64)
+	body.Push(SSH_FXP_NAME)
+	AppendU32BE(body, reqId)
+	AppendU32BE(body, entries.Len() as U32)
+	var i: I64 = 0
+	for i < entries.Len() {
+		AppendSshString(body, entries[i].filename)
+		AppendSshString(body, entries[i].longname)
+		entries[i].attrs.EncodeInto(body)
+		i += 1
+	}
+	FrameSftpPacket(body.AsSlice())
+}
+
+/// Decoded `SSH_FXP_STATUS` fields.
+pub struct SftpStatus {
+	pub requestId: U32
+	pub code: U32
+	pub message: String
+}
+
+/// Decodes an `SSH_FXP_STATUS` body (starting with `SSH_FXP_STATUS`).
+pub fun DecodeSftpStatus(body: Slice[U8]) -> SftpStatus ! SshError {
+	var r = WireReader.New(body)
+	let t = try r.ReadU8()
+	if t != SSH_FXP_STATUS {
+		return .Err(SshError.New(.SftpError, "sftp: expected SSH_FXP_STATUS"))
+	}
+	let reqId = try r.ReadU32()
+	let code = try r.ReadU32()
+	let msg = if r.Remaining() >= 4 {
+		try r.ReadString(4096)
+	} else {
+		""
+	}
+	.Ok(SftpStatus{ requestId: reqId; code: code; message: msg })
+}
+
+/// Decodes an `SSH_FXP_NAME` body into a list of `SftpDirEntry`.
+pub fun DecodeSftpNameEntries(body: Slice[U8], expectedReqId: U32) -> List[SftpDirEntry] ! SshError {
+	var r = WireReader.New(body)
+	let t = try r.ReadU8()
+	if t != SSH_FXP_NAME {
+		return .Err(SshError.New(.SftpError, "sftp: expected SSH_FXP_NAME"))
+	}
+	let reqId = try r.ReadU32()
+	if reqId != expectedReqId {
+		return .Err(SshError.New(.SftpError, "sftp: response request-id mismatch"))
+	}
+	let count = try r.ReadU32()
+	if count > 4096u32 {
+		return .Err(SshError.New(.LimitExceeded, "sftp: directory batch count exceeds limit"))
+	}
+	let out: List[SftpDirEntry] = List[SftpDirEntry].WithCapacity(count as I64)
+	var i: U32 = 0u32
+	for i < count {
+		let fname = try r.ReadString(4096)
+		let lname = try r.ReadString(4096)
+		let attrs = try SftpAttrs.Decode(var r)
+		out.Push(SftpDirEntry{ filename: fname; longname: lname; attrs: attrs })
+		i += 1u32
+	}
+	.Ok(out)
+}

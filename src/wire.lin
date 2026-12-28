@@ -1,0 +1,237 @@
+//! RFC 4251 binary wire encoding and decoding primitives (`byte`, `boolean`, `uint32`,
+//! `uint64`, `string`, `mpint`, `name-list`) with overflow-safe subtraction bounds.
+
+import core.bits
+import core.mem
+
+/// Reads a big-endian `U32` from `data` at `off` after checking `off >= 0` and `data.Len() - off >= 4`.
+pub fun ReadU32BE(data: Slice[U8], off: I64) -> U32 ! SshError {
+	let n = data.Len()
+	if off < 0 || off > n || n - off < 4 {
+		return .Err(SshError.New(.Protocol, "wire: truncated uint32"))
+	}
+	// SAFETY: `0 <= off <= n` and `n - off >= 4`, so 4 bytes at `data.AsPtr() + off` are in bounds.
+	let raw = fixed (data) {
+		unsafe mem.ReadUnaligned[U32]((data.AsPtr() + off) as *U32)
+	}
+	.Ok(bits.SwapBytes32(raw))
+}
+
+/// Reads a big-endian `U64` from `data` at `off` after checking `off >= 0` and `data.Len() - off >= 8`.
+pub fun ReadU64BE(data: Slice[U8], off: I64) -> U64 ! SshError {
+	let n = data.Len()
+	if off < 0 || off > n || n - off < 8 {
+		return .Err(SshError.New(.Protocol, "wire: truncated uint64"))
+	}
+	// SAFETY: `0 <= off <= n` and `n - off >= 8`, so 8 bytes at `data.AsPtr() + off` are in bounds.
+	let raw = fixed (data) {
+		unsafe mem.ReadUnaligned[U64]((data.AsPtr() + off) as *U64)
+	}
+	.Ok(bits.SwapBytes64(raw))
+}
+
+/// Appends a big-endian `U32` into `buf` using a single unaligned store.
+pub fun AppendU32BE(buf: List[U8], v: U32) {
+	let old = buf.Len()
+	buf.Reserve(4)
+	// SAFETY: `Reserve(4)` guarantees capacity for `old + 4` bytes; all 4 bytes are written immediately.
+	unsafe buf.SetLen(old + 4)
+	let s = buf.AsSlice()
+	fixed (s) {
+		unsafe mem.WriteUnaligned[U32]((s.AsPtr() + old) as *U32, bits.SwapBytes32(v))
+	}
+}
+
+/// Appends a big-endian `U64` into `buf` using a single unaligned store.
+pub fun AppendU64BE(buf: List[U8], v: U64) {
+	let old = buf.Len()
+	buf.Reserve(8)
+	// SAFETY: `Reserve(8)` guarantees capacity for `old + 8` bytes; all 8 bytes are written immediately.
+	unsafe buf.SetLen(old + 8)
+	let s = buf.AsSlice()
+	fixed (s) {
+		unsafe mem.WriteUnaligned[U64]((s.AsPtr() + old) as *U64, bits.SwapBytes64(v))
+	}
+}
+
+/// Appends an RFC 4251 `string` (4-byte BE length + raw bytes) into `buf`.
+pub fun AppendSshBytes(buf: List[U8], data: Slice[U8]) {
+	AppendU32BE(buf, data.Len() as U32)
+	if data.Len() > 0 {
+		buf.AppendSlice(data)
+	}
+}
+
+/// Appends a UTF-8 `String` as an RFC 4251 `string`.
+pub fun AppendSshString(buf: List[U8], s: String) {
+	AppendSshBytes(buf, s.Bytes())
+}
+
+/// Appends a comma-separated RFC 4251 `name-list`.
+pub fun AppendNameList(buf: List[U8], names: Slice[String]) {
+	var total: I64 = 0
+	var i: I64 = 0
+	for i < names.Len() {
+		if i > 0 {
+			total += 1
+		}
+		total += names[i].Len()
+		i += 1
+	}
+	AppendU32BE(buf, total as U32)
+	i = 0
+	for i < names.Len() {
+		if i > 0 {
+			buf.Push(b',')
+		}
+		let bs = names[i].Bytes()
+		if bs.Len() > 0 {
+			buf.AppendSlice(bs)
+		}
+		i += 1
+	}
+}
+
+/// Appends an unsigned big-endian byte sequence as a canonical RFC 4251 `mpint`.
+///
+/// Strips leading zero bytes and prepends `0x00` if the most significant bit is set.
+pub fun AppendMpintUnsigned(buf: List[U8], bigEndianMagnitude: Slice[U8]) {
+	let n = bigEndianMagnitude.Len()
+	var start: I64 = 0
+	for start < n && bigEndianMagnitude[start] == 0u8 {
+		start += 1
+	}
+	if start == n {
+		// Value 0 is encoded as 0-length string per RFC 4251 §5.
+		AppendU32BE(buf, 0u32)
+		return
+	}
+	let sig = bigEndianMagnitude[start..n]
+	let needZero = (sig[0] & 0x80u8) != 0u8
+	let encLen = sig.Len() + (if needZero { 1 } else { 0 })
+	AppendU32BE(buf, encLen as U32)
+	if needZero {
+		buf.Push(0u8)
+	}
+	buf.AppendSlice(sig)
+}
+
+/// Zero-copy cursor for decoding RFC 4251 binary fields from a `Slice[U8]`.
+pub struct WireReader {
+	data: Slice[U8]
+	pos: I64
+}
+
+def WireReader {
+	/// Creates a new reader over `data`.
+	pub fun New(data: Slice[U8]) -> WireReader {
+		WireReader{ data: data; pos: 0 }
+	}
+
+	/// Returns the number of unread bytes remaining.
+	pub fun Remaining(self) -> I64 {
+		self.data.Len() - self.pos
+	}
+
+	/// Returns the current byte offset.
+	pub fun Pos(self) -> I64 {
+		self.pos
+	}
+
+	/// Reads a single `U8`.
+	pub fun ReadU8(var self) -> U8 ! SshError {
+		if self.data.Len() - self.pos < 1 {
+			return .Err(SshError.New(.Protocol, "wire: unexpected EOF reading byte"))
+		}
+		let b = self.data[self.pos]
+		self.pos += 1
+		.Ok(b)
+	}
+
+	/// Reads an RFC 4251 `boolean` (non-zero is `true`).
+	pub fun ReadBool(var self) -> Bool ! SshError {
+		let b = try self.ReadU8()
+		.Ok(b != 0u8)
+	}
+
+	/// Reads a big-endian `U32`.
+	pub fun ReadU32(var self) -> U32 ! SshError {
+		let v = try ReadU32BE(self.data, self.pos)
+		self.pos += 4
+		.Ok(v)
+	}
+
+	/// Reads a big-endian `U64`.
+	pub fun ReadU64(var self) -> U64 ! SshError {
+		let v = try ReadU64BE(self.data, self.pos)
+		self.pos += 8
+		.Ok(v)
+	}
+
+	/// Reads `count` raw bytes as a zero-copy sub-slice.
+	pub fun ReadExact(var self, count: I64) -> Slice[U8] ! SshError {
+		if count < 0 || count > self.data.Len() - self.pos {
+			return .Err(SshError.New(.Protocol, "wire: truncated fixed byte range"))
+		}
+		let out = self.data[self.pos..self.pos + count]
+		self.pos += count
+		.Ok(out)
+	}
+
+	/// Reads an RFC 4251 length-prefixed `string` as a zero-copy byte slice,
+	/// enforcing `maxLen` to prevent allocation or DoS bombs.
+	pub fun ReadBytes(var self, maxLen: I64) -> Slice[U8] ! SshError {
+		let rawLen = try self.ReadU32()
+		let len = rawLen as I64
+		if len < 0 || len > maxLen {
+			return .Err(SshError.New(.LimitExceeded, "wire: string length exceeds limit"))
+		}
+		if len > self.data.Len() - self.pos {
+			return .Err(SshError.New(.Protocol, "wire: truncated string payload"))
+		}
+		let out = self.data[self.pos..self.pos + len]
+		self.pos += len
+		.Ok(out)
+	}
+
+	/// Reads an RFC 4251 `string` and converts it to a `String`.
+	pub fun ReadString(var self, maxLen: I64) -> String ! SshError {
+		let bs = try self.ReadBytes(maxLen)
+		.Ok(String.FromBytes(bs))
+	}
+
+	/// Reads a comma-separated RFC 4251 `name-list`.
+	pub fun ReadNameList(var self, maxLen: I64) -> List[String] ! SshError {
+		let raw = try self.ReadBytes(maxLen)
+		let out: List[String] = []
+		if raw.Len() == 0 {
+			return .Ok(out)
+		}
+		var start: I64 = 0
+		var i: I64 = 0
+		let n = raw.Len()
+		for i < n {
+			if raw[i] == b',' {
+				if i == start {
+					return .Err(SshError.New(.Protocol, "wire: empty entry in name-list"))
+				}
+				out.Push(String.FromBytes(raw[start..i]))
+				start = i + 1
+			}
+			i += 1
+		}
+		if start == n {
+			return .Err(SshError.New(.Protocol, "wire: trailing comma in name-list"))
+		}
+		out.Push(String.FromBytes(raw[start..n]))
+		.Ok(out)
+	}
+
+	/// Ensures no unconsumed trailing bytes remain.
+	pub fun ExpectEof(self) -> Unit ! SshError {
+		if self.pos != self.data.Len() {
+			return .Err(SshError.New(.Protocol, "wire: unexpected trailing bytes"))
+		}
+		.Ok(.())
+	}
+}
