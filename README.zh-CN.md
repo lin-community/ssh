@@ -1,6 +1,8 @@
 # ssh
 
-纯 Lin 实现的 RFC 4251–4254 SSH-2 客户端库，内置 `curve25519-sha256` 密钥交换、双 AEAD 加密传输（`aes256-gcm@openssh.com` 与 `chacha20-poly1305@openssh.com`）、默认 **Fail-Closed** `known_hosts` 主机指纹校验、多路复用 `session` 通道（`Exec` / `ExecWithEnv`）以及 SFTP v3（`ReadFile`、`WriteFile`、`ReadDir`、`Stat`、`Mkdir`、`Remove`）。
+[English](README.md) | 简体中文
+
+纯 Lin 实现的 RFC 4251–4254 SSH-2 客户端库，内置 `curve25519-sha256` 密钥交换、双 AEAD 加密传输（`aes256-gcm@openssh.com` 与 `chacha20-poly1305@openssh.com`）、默认 **Fail-Closed** `known_hosts` 主机指纹校验、多路复用 `session` 通道（`Exec` / `ExecWithEnv`）以及 SFTP v3（`ReadFile`、`WriteFile`、`ReadDir`、`Stat`、`Mkdir`、`Remove`）。要求 Lin `>=0.22.0`。
 
 零外部依赖。Sans-IO 传输层、线协议编解码、KEX、AEAD、`known_hosts`、通道与 SFTP v3 核心全量零警告支持 `native`、`x86_64-linux`、`wasm32-wasi` 与 `js-none`；TCP 网络客户端通过 `@file:When(BuildTarget.HAS_NET)` 隔离。
 

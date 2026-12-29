@@ -1,6 +1,8 @@
 # ssh
 
-Pure-Lin RFC 4251–4254 SSH-2 client library with `curve25519-sha256` key exchange, AEAD transport (`aes256-gcm@openssh.com` and `chacha20-poly1305@openssh.com`), mandatory Fail-Closed `known_hosts` host-key verification, multiplexed `session` channels (`Exec` / `ExecWithEnv`), and SFTP v3 (`ReadFile`, `WriteFile`, `ReadDir`, `Stat`, `Mkdir`, `Remove`).
+English | [简体中文](README.zh-CN.md)
+
+Pure-Lin RFC 4251–4254 SSH-2 client library with `curve25519-sha256` key exchange, AEAD transport (`aes256-gcm@openssh.com` and `chacha20-poly1305@openssh.com`), mandatory Fail-Closed `known_hosts` host-key verification, multiplexed `session` channels (`Exec` / `ExecWithEnv`), and SFTP v3 (`ReadFile`, `WriteFile`, `ReadDir`, `Stat`, `Mkdir`, `Remove`). Requires Lin `>=0.22.0`.
 
 Zero external dependencies. The Sans-IO transport, wire codec, KEX, AEAD, `known_hosts`, channel, and SFTP v3 core compile cleanly across `native`, `x86_64-linux`, `wasm32-wasi`, and `js-none`; TCP client I/O is gated with `@file:When(BuildTarget.HAS_NET)`.
 
