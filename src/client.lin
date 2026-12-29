@@ -104,8 +104,8 @@ def SshClient {
 			}
 		}
 
-		// 2. KEXINIT exchange & algorithm negotiation.
-		let clientKexInit = match BuildDefaultKexInit(cfg.preferredCiphers.AsSlice()) {
+		// 2. KEXINIT exchange & algorithm negotiation (advertises kex-strict-c-v00@openssh.com).
+		let clientKexInit = match BuildClientKexInit(cfg.preferredCiphers.AsSlice()) {
 			.Ok(k) => k
 			.Err(e) => {
 				client.Close()
@@ -120,6 +120,7 @@ def SshClient {
 				return .Err(e)
 			}
 		}
+		let seqBeforeServerKex = client.transport.RecvSeq()
 		let serverKexPayload = match client.RecvNextTransportPacket() {
 			.Ok(p) => p
 			.Err(e) => {
@@ -133,6 +134,13 @@ def SshClient {
 				client.Close()
 				return .Err(e)
 			}
+		}
+		if HasStrictKexServer(serverKexInit) {
+			if seqBeforeServerKex != 0u64 || client.transport.RecvSeq() != 1u64 {
+				client.Close()
+				return .Err(SshError.New(.Protocol, "kex: strict-kex violation: server KEXINIT was not initial packet"))
+			}
+			client.transport.SetStrictKex(true)
 		}
 		let algs = match NegotiateKex(clientKexInit, serverKexInit) {
 			.Ok(a) => a
@@ -219,6 +227,7 @@ def SshClient {
 			return .Err(SshError.New(.Protocol, "kex: expected SSH_MSG_NEWKEYS from server"))
 		}
 		client.transport.ActivateRecvCipher(derived.s2c)
+		client.transport.MarkInitialKexDone()
 		client.sessionId = derived.sessionId
 		client.negotiated = algs
 
@@ -452,7 +461,12 @@ def SshClient {
 		let initPkt = EncodeSftpInit()
 		let chInit = EncodeChannelData(sess.remoteId, initPkt.AsSlice())
 		try self.SendPacket(chInit.AsSlice())
-		sess.remoteWindow -= initPkt.Len() as U32
+		let initLen = initPkt.Len() as U32
+		if sess.remoteWindow >= initLen {
+			sess.remoteWindow -= initLen
+		} else {
+			sess.remoteWindow = 0u32
+		}
 		var verBody: List[U8] = []
 		for {
 			match try TryDecodeSftpFrame(sess.rxBuf.AsSlice()) {
@@ -632,6 +646,7 @@ def SshClient {
 			let payload = try self.transport.DecodePacket(frame)
 			self.recvPos += frameLen
 			let mt = payload[0]
+			try self.transport.ValidatePreNewKeysMessage(mt)
 			if mt == SSH_MSG_IGNORE || mt == SSH_MSG_DEBUG {
 				continue
 			}

@@ -22,6 +22,8 @@ struct MockServerConfig {
 	expectedPassword: String
 	expectedClientPub: Array[U8, 32]
 	corruptTagOnAuth: Bool = false
+	enableStrictKex: Bool = false
+	injectIgnoreBeforeNewKeys: Bool = false
 }
 
 struct MockConn {
@@ -157,6 +159,9 @@ fun RunMockSshServerOnce(listener: net.TcpListener, cfg: MockServerConfig) {
 		.Ok(k) => k
 		.Err(_) => return
 	}
+	if cfg.enableStrictKex {
+		serverKex.kexAlgs.Push(KEX_STRICT_SERVER)
+	}
 	let serverKexPayload = EncodeKexInit(serverKex)
 	if !conn.SendPacket(serverKexPayload.AsSlice()) {
 		return
@@ -168,6 +173,9 @@ fun RunMockSshServerOnce(listener: net.TcpListener, cfg: MockServerConfig) {
 	let clientKex = match DecodeKexInit(clientKexPayload.AsSlice()) {
 		.Ok(k) => k
 		.Err(_) => return
+	}
+	if cfg.enableStrictKex && HasStrictKexClient(clientKex) {
+		conn.transport.SetStrictKex(true)
 	}
 	let algs = match NegotiateKex(clientKex, serverKex) {
 		.Ok(a) => a
@@ -214,6 +222,15 @@ fun RunMockSshServerOnce(listener: net.TcpListener, cfg: MockServerConfig) {
 	let reply = EncodeKexEcdhReply(hostBlob.AsSlice(), srvEph.publicKey, sigBlob.AsSlice())
 	if !conn.SendPacket(reply.AsSlice()) {
 		return
+	}
+
+	if cfg.injectIgnoreBeforeNewKeys {
+		// CVE-2023-48795 Terrapin simulation: inject SSH_MSG_IGNORE before NEWKEYS.
+		let ign: List[U8] = [SSH_MSG_IGNORE]
+		AppendSshString(ign, "terrapin-probe")
+		if !conn.SendPacket(ign.AsSlice()) {
+			return
+		}
 	}
 
 	let newKeys: Slice[U8] = [SSH_MSG_NEWKEYS]
@@ -840,4 +857,137 @@ fun TestEndToEndFailClosedAdversarialRejections(t: ^testing.Test) {
 		.Err(e) => t.Equal(e.kind.Name(), "AuthFailed")
 	}
 	t4.Join()
+
+	// 5. Strict-KEX (CVE-2023-48795 Terrapin): normal strict-KEX succeeds with seqno reset to 0.
+	let s5 = StartMockServer(MockServerConfig{
+		hostSeed: hostSeed
+		cipher: .ChaCha20Poly1305
+		expectedUser: "u"
+		expectedPassword: "p"
+		expectedClientPub: Array.Zero()
+		enableStrictKex: true
+	})
+	let p5 = s5.port
+	let t5 = s5.task
+	var kh5 = KnownHosts.Empty()
+	kh5.AddEd25519("127.0.0.1", p5, hostPub)
+	var c5 = MustOk(SshClient.Connect(SshClientConfig{
+		host: "127.0.0.1"
+		port: p5
+		username: "u"
+		auth: .Password("p")
+		knownHosts: kh5
+		preferredCiphers: [.ChaCha20Poly1305]
+	}))
+	let out5 = MustOk(c5.Exec("strict-kex-ok"))
+	t.Equal(out5.StdoutString(), "ran:strict-kex-ok")
+	c5.Close()
+	t5.Join()
+
+	// 6. Strict-KEX Terrapin attack: injected SSH_MSG_IGNORE before NEWKEYS MUST fail-closed with Protocol!
+	let s6 = StartMockServer(MockServerConfig{
+		hostSeed: hostSeed
+		cipher: .ChaCha20Poly1305
+		expectedUser: "u"
+		expectedPassword: "p"
+		expectedClientPub: Array.Zero()
+		enableStrictKex: true
+		injectIgnoreBeforeNewKeys: true
+	})
+	let p6 = s6.port
+	let t6 = s6.task
+	var kh6 = KnownHosts.Empty()
+	kh6.AddEd25519("127.0.0.1", p6, hostPub)
+	match SshClient.Connect(SshClientConfig{
+		host: "127.0.0.1"
+		port: p6
+		username: "u"
+		auth: .Password("p")
+		knownHosts: kh6
+		preferredCiphers: [.ChaCha20Poly1305]
+	}) {
+		.Ok(c) => {
+			var mc = c
+			mc.Close()
+			t.Fail("strict-kex MUST reject pre-NEWKEYS SSH_MSG_IGNORE (Terrapin)")
+		}
+		.Err(e) => t.Equal(e.kind.Name(), "Protocol")
+	}
+	t6.Join()
+}
+
+@Test
+fun TestConcurrentRaceSshTransportAndKnownHosts(t: ^testing.Test) {
+	let hostSeed: Array[U8, 32] = [
+		31u8, 32u8, 33u8, 34u8, 35u8, 36u8, 37u8, 38u8, 39u8, 40u8, 41u8, 42u8, 43u8, 44u8, 45u8,
+		46u8, 47u8, 48u8, 49u8, 50u8, 51u8, 52u8, 53u8, 54u8, 55u8, 56u8, 57u8, 58u8, 59u8, 60u8,
+		61u8, 62u8,
+	]
+	let hostPub = crypto.Ed25519PublicKey(hostSeed)
+	let hostBlob = EncodeEd25519HostKeyBlob(hostPub)
+	let khLine = FormatKnownHostsEd25519Line("race.example.com", 22u16, hostPub)
+	let sharedKh = MustOk(KnownHosts.Parse(khLine))
+
+	let doneCh: Channel[Bool] = Channel[Bool].New(8)
+	var g: I64 = 0
+	for g < 8 {
+		let workerId = g
+		_ = spawn {
+			let suite: CipherSuite = if workerId % 2 == 0 {
+				.Aes256Gcm
+			} else {
+				.ChaCha20Poly1305
+			}
+			let key = List[U8].WithCapacity(suite.KeyLen())
+			var i: I64 = 0
+			for i < suite.KeyLen() {
+				key.Push((workerId * 19 + i * 7 + 1 & 0xFF) as U8)
+				i += 1
+			}
+			let iv = List[U8].WithCapacity(suite.IvLen())
+			i = 0
+			for i < suite.IvLen() {
+				iv.Push((workerId * 13 + i & 0xFF) as U8)
+				i += 1
+			}
+			var tx = SshTransport.New()
+			var rx = SshTransport.New()
+			tx.SetStrictKex(true)
+			rx.SetStrictKex(true)
+			tx.ActivateSendCipher(MustOk(SshAead.New(suite, key.AsSlice(), iv.AsSlice())))
+			rx.ActivateRecvCipher(MustOk(SshAead.New(suite, key.AsSlice(), iv.AsSlice())))
+			var ok = true
+			var step: I64 = 0
+			for step < 16 {
+				match sharedKh.Verify("race.example.com", 22u16, "ssh-ed25519", hostBlob.AsSlice()) {
+					.Ok(_) => {}
+					.Err(_) => {
+						ok = false
+					}
+				}
+				let msg: List[U8] = [SSH_MSG_CHANNEL_DATA, workerId as U8, step as U8, 0x5Au8]
+				let wire = MustOk(tx.EncodePacket(msg.AsSlice()))
+				let dec = MustOk(rx.DecodePacket(wire.AsSlice()))
+				if !crypto.ConstantTimeEq(dec.AsSlice(), msg.AsSlice()) {
+					ok = false
+				}
+				step += 1
+			}
+			tx.Zeroize()
+			rx.Zeroize()
+			_ = doneCh <- ok
+		}
+		g += 1
+	}
+	var passed: I64 = 0
+	var r: I64 = 0
+	for r < 8 {
+		if let .Some(ok) = <-doneCh {
+			if ok {
+				passed += 1
+			}
+		}
+		r += 1
+	}
+	t.Equal(passed, 8, "all 8 concurrent SSH AEAD + KnownHosts workers must pass")
 }

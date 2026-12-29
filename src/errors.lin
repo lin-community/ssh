@@ -80,11 +80,16 @@ def SshError: ToString {
 
 /// Hard safety limits enforced on incoming wire packets and payloads to prevent memory exhaustion.
 pub const MAX_SSH_PACKET_BYTES: I64 = 262144
+pub const RFC4253_MIN_MAX_PACKET_BYTES: I64 = 35000
 pub const MAX_SSH_BANNER_BYTES: I64 = 255
 pub const MAX_SFTP_PACKET_BYTES: I64 = 262144
 pub const MAX_SFTP_READ_CHUNK: I64 = 32768
 pub const MAX_SFTP_WRITE_CHUNK: I64 = 32768
 pub const MAX_AEAD_PACKETS_PER_KEY: U64 = 0x40000000u64
+
+/// OpenSSH strict-KEX pseudo-algorithms (CVE-2023-48795 Terrapin mitigation).
+pub const KEX_STRICT_CLIENT: String = "kex-strict-c-v00@openssh.com"
+pub const KEX_STRICT_SERVER: String = "kex-strict-s-v00@openssh.com"
 
 /// RFC 4253 / 4252 / 4254 SSH-2 message type numbers.
 pub const SSH_MSG_DISCONNECT: U8 = 1u8

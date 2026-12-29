@@ -584,20 +584,33 @@ def Poly1305 {
 	}
 }
 
+@NoGC
 fun ZeroizeU32Array8(var a: Array[U32, 8]) {
-	var i: I64 = 0
-	for i < 8 {
-		a[i] = 0u32
-		i += 1
+	let s = a.AsSlice()
+	unsafe {
+		fixed (s) {
+			let p = s.AsPtr() as *U8
+			var i: I64 = 0
+			for i < 32 {
+				mem.VolatileWrite[U8](p + i, 0u8)
+				i += 1
+			}
+		}
 	}
 }
 
 @NoGC
 fun ZeroizeU32Array16(var a: Array[U32, 16]) {
-	var i: I64 = 0
-	for i < 16 {
-		a[i] = 0u32
-		i += 1
+	let s = a.AsSlice()
+	unsafe {
+		fixed (s) {
+			let p = s.AsPtr() as *U8
+			var i: I64 = 0
+			for i < 64 {
+				mem.VolatileWrite[U8](p + i, 0u8)
+				i += 1
+			}
+		}
 	}
 }
 

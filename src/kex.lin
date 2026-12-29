@@ -88,6 +88,37 @@ pub struct NegotiatedAlgs {
 	pub cipherS2c: CipherSuite
 }
 
+/// Returns `true` if `k.kexAlgs` advertises OpenSSH client strict-KEX (`kex-strict-c-v00@openssh.com`).
+pub fun HasStrictKexClient(k: KexInit) -> Bool {
+	var i: I64 = 0
+	for i < k.kexAlgs.Len() {
+		if k.kexAlgs[i] == KEX_STRICT_CLIENT {
+			return true
+		}
+		i += 1
+	}
+	false
+}
+
+/// Returns `true` if `k.kexAlgs` advertises OpenSSH server strict-KEX (`kex-strict-s-v00@openssh.com`).
+pub fun HasStrictKexServer(k: KexInit) -> Bool {
+	var i: I64 = 0
+	for i < k.kexAlgs.Len() {
+		if k.kexAlgs[i] == KEX_STRICT_SERVER {
+			return true
+		}
+		i += 1
+	}
+	false
+}
+
+/// Builds a client `KEXINIT` proposal including `kex-strict-c-v00@openssh.com` (CVE-2023-48795 Terrapin mitigation).
+pub fun BuildClientKexInit(preferredCiphers: Slice[CipherSuite]) -> KexInit ! SshError {
+	let k = try BuildDefaultKexInit(preferredCiphers)
+	k.kexAlgs.Push(KEX_STRICT_CLIENT)
+	.Ok(k)
+}
+
 /// Builds the client or server `KEXINIT` proposal for the preferred cipher list.
 pub fun BuildDefaultKexInit(preferredCiphers: Slice[CipherSuite]) -> KexInit ! SshError {
 	let randCookie = match rand.Bytes(16) {
@@ -195,10 +226,18 @@ pub fun DecodeKexInit(payload: Slice[U8]) -> KexInit ! SshError {
 	})
 }
 
+fun IsKexPseudoAlg(name: String) -> Bool {
+	name == KEX_STRICT_CLIENT || name == KEX_STRICT_SERVER || name == "ext-info-c" || name == "ext-info-s"
+}
+
 fun FirstCommonAlg(clientList: List[String], serverList: List[String]) -> ?String {
 	var i: I64 = 0
 	for i < clientList.Len() {
 		let c = clientList[i]
+		if IsKexPseudoAlg(c) {
+			i += 1
+			continue
+		}
 		var j: I64 = 0
 		for j < serverList.Len() {
 			if serverList[j] == c {
@@ -484,6 +523,16 @@ pub struct DerivedSessionKeys {
 	pub exchangeHash: Array[U8, 32]
 	pub c2s: SshAead
 	pub s2c: SshAead
+}
+
+def DerivedSessionKeys {
+	/// Volatile-zeroizes session identifiers, exchange hash, and both directional AEAD ciphers.
+	pub fun Zeroize(var self) {
+		crypto.Zeroize(self.sessionId.AsSlice())
+		crypto.Zeroize(self.exchangeHash.AsSlice())
+		self.c2s.Zeroize()
+		self.s2c.Zeroize()
+	}
 }
 
 /// Generates a fresh 32-byte random X25519 ephemeral scalar and public key.

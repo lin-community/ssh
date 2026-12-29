@@ -367,3 +367,190 @@ fun TestDecodeUserAuthRequestNone(t: ^testing.Test) {
 		.Err(e) => ExpectSshErrKind(t, e, .Protocol, "none auth trailing byte")
 	}
 }
+
+@Test
+fun TestTortureOversizedPacketBombsAndInvalidPadding(t: ^testing.Test) {
+	// 1. Oversized packet length bombs MUST fail-closed BEFORE allocating (both default and RFC 4253 35000 limit).
+	let tr35k = MustOk(SshTransport.WithMaxPacketBytes(RFC4253_MIN_MAX_PACKET_BYTES))
+	let bombLens: List[U32] = [0u32, 4u32, 35001u32, 0x40000000u32, 0x7FFFFFFFu32, 0xFFFFFFFFu32]
+	for bl in bombLens {
+		let hdr: List[U8] = []
+		AppendU32BE(hdr, bl)
+		match tr35k.PeekWireFrameLength(hdr.AsSlice()) {
+			.Ok(_) => t.Fail("packet length bomb must be rejected: " + bl.ToString())
+			.Err(e) => ExpectSshErrKind(t, e, .LimitExceeded, "packet bomb " + bl.ToString())
+		}
+	}
+
+	// Default 256 KiB cap also rejects 262145 and 0x40000000.
+	let trDefault = SshTransport.New()
+	let bigLens: List[U32] = [262145u32, 0x40000000u32, 0xFFFFFFFFu32]
+	for bl in bigLens {
+		let hdr: List[U8] = []
+		AppendU32BE(hdr, bl)
+		match trDefault.PeekWireFrameLength(hdr.AsSlice()) {
+			.Ok(_) => t.Fail("default transport must reject bomb: " + bl.ToString())
+			.Err(e) => ExpectSshErrKind(t, e, .LimitExceeded, "default bomb " + bl.ToString())
+		}
+	}
+
+	// 2. Invalid padding length (< 4, == bodyLen - 1 empty payload, == bodyLen, > bodyLen) MUST fail with .Protocol.
+	let badPads: List[U8] = [0u8, 1u8, 2u8, 3u8, 11u8, 12u8, 200u8]
+	for pad in badPads {
+		var dec = SshTransport.New()
+		let frame: List[U8] = []
+		AppendU32BE(frame, 12u32)
+		frame.Push(pad)
+		var i: I64 = 0
+		for i < 11 {
+			frame.Push(0x41u8)
+			i += 1
+		}
+		match dec.DecodePacket(frame.AsSlice()) {
+			.Ok(_) => t.Fail("invalid padding length must be rejected: " + pad.ToString())
+			.Err(e) => ExpectSshErrKind(t, e, .Protocol, "bad pad " + pad.ToString())
+		}
+	}
+}
+
+@Test
+fun TestStrictKexTerrapinAndSeqWrapAndVolatileZeroize(t: ^testing.Test) {
+	// 1. Strict KEX (CVE-2023-48795 Terrapin): client advertises kex-strict-c-v00@openssh.com,
+	//    pseudo-algorithms are never chosen as KEX algorithm, and pre-NEWKEYS noise is rejected.
+	let ciphers: List[CipherSuite] = [.Aes256Gcm, .ChaCha20Poly1305]
+	let ck = MustOk(BuildClientKexInit(ciphers.AsSlice()))
+	t.Assert(HasStrictKexClient(ck), "client KEXINIT must advertise kex-strict-c-v00@openssh.com")
+	let sk = MustOk(BuildDefaultKexInit(ciphers.AsSlice()))
+	sk.kexAlgs.Push(KEX_STRICT_SERVER)
+	t.Assert(HasStrictKexServer(sk), "server KEXINIT strict-kex detection")
+	let algs = MustOk(NegotiateKex(ck, sk))
+	t.Equal(algs.kexAlg, "curve25519-sha256")
+
+	var tr = SshTransport.New()
+	tr.SetStrictKex(true)
+	t.Assert(tr.IsStrictKex(), "strictKex flag enabled")
+	// Pre-NEWKEYS: IGNORE, DEBUG, UNIMPLEMENTED, USERAUTH_REQUEST must ALL fail-closed!
+	let forbiddenPreNewKeys: List[U8] = [
+		SSH_MSG_IGNORE, SSH_MSG_DEBUG, SSH_MSG_UNIMPLEMENTED, SSH_MSG_SERVICE_REQUEST,
+		SSH_MSG_USERAUTH_REQUEST,
+	]
+	for mt in forbiddenPreNewKeys {
+		match tr.ValidatePreNewKeysMessage(mt) {
+			.Ok(_) => t.Fail("strict-kex must reject pre-NEWKEYS msg " + mt.ToString())
+			.Err(e) => ExpectSshErrKind(t, e, .Protocol, "strict-kex pre-NEWKEYS " + mt.ToString())
+		}
+	}
+	// Allowed pre-NEWKEYS KEX messages pass.
+	let allowedPreNewKeys: List[U8] = [
+		SSH_MSG_KEXINIT, SSH_MSG_KEX_ECDH_INIT, SSH_MSG_KEX_ECDH_REPLY, SSH_MSG_NEWKEYS,
+		SSH_MSG_DISCONNECT,
+	]
+	for mt in allowedPreNewKeys {
+		match tr.ValidatePreNewKeysMessage(mt) {
+			.Ok(_) => {}
+			.Err(e) => t.Fail("strict-kex rejected legal KEX msg: " + e.ToString())
+		}
+	}
+
+	// Simulate 3 cleartext packets before NEWKEYS; ActivateSendCipher/ActivateRecvCipher MUST reset seqno to 0!
+	_ = MustOk(tr.EncodePacket([SSH_MSG_KEXINIT, 1u8]))
+	_ = MustOk(tr.EncodePacket([SSH_MSG_KEX_ECDH_INIT, 2u8]))
+	_ = MustOk(tr.EncodePacket([SSH_MSG_NEWKEYS]))
+	t.Equal(tr.SendSeq(), 3u64)
+	let key32 = List[U8].WithCapacity(32)
+	let iv12 = List[U8].WithCapacity(12)
+	var ki: I64 = 0
+	for ki < 32 {
+		key32.Push((ki + 1) as U8)
+		ki += 1
+	}
+	ki = 0
+	for ki < 12 {
+		iv12.Push((ki + 10) as U8)
+		ki += 1
+	}
+	tr.ActivateSendCipher(MustOk(SshAead.New(.Aes256Gcm, key32.AsSlice(), iv12.AsSlice())))
+	tr.ActivateRecvCipher(MustOk(SshAead.New(.Aes256Gcm, key32.AsSlice(), iv12.AsSlice())))
+	t.Equal(tr.SendSeq(), 0u64, "strict-kex resets sendSeq to 0 on NEWKEYS")
+	t.Equal(tr.RecvSeq(), 0u64, "strict-kex resets recvSeq to 0 on NEWKEYS")
+	tr.MarkInitialKexDone()
+	// After initial KEX is done, IGNORE/DEBUG are allowed again.
+	MustOk(tr.ValidatePreNewKeysMessage(SSH_MSG_IGNORE))
+
+	// 2. Sequence-number 32-bit wraparound (0xFFFFFFFF -> 0) for both AEAD suites.
+	let suites: List[CipherSuite] = [.Aes256Gcm, .ChaCha20Poly1305]
+	for suite in suites {
+		let kBuf = List[U8].WithCapacity(suite.KeyLen())
+		var bi: I64 = 0
+		for bi < suite.KeyLen() {
+			kBuf.Push((bi * 11 + 3) as U8)
+			bi += 1
+		}
+		let iBuf = List[U8].WithCapacity(suite.IvLen())
+		bi = 0
+		for bi < suite.IvLen() {
+			iBuf.Push((bi * 7 + 5) as U8)
+			bi += 1
+		}
+		var tx = SshTransport.New()
+		var rx = SshTransport.New()
+		tx.ActivateSendCipher(MustOk(SshAead.New(suite, kBuf.AsSlice(), iBuf.AsSlice())))
+		rx.ActivateRecvCipher(MustOk(SshAead.New(suite, kBuf.AsSlice(), iBuf.AsSlice())))
+		tx.SetSendSeqForTest(0xFFFFFFFFu64)
+		rx.SetRecvSeqForTest(0xFFFFFFFFu64)
+
+		let p1: Slice[U8] = [SSH_MSG_CHANNEL_DATA, 0x01u8, 0x02u8, 0x03u8]
+		let w1 = MustOk(tx.EncodePacket(p1))
+		t.Equal(tx.SendSeq(), 0u64, suite.WireName() + " sendSeq wrapped to 0")
+		let d1 = MustOk(rx.DecodePacket(w1.AsSlice()))
+		t.Equal(rx.RecvSeq(), 0u64, suite.WireName() + " recvSeq wrapped to 0")
+		t.Assert(crypto.ConstantTimeEq(d1.AsSlice(), p1), suite.WireName() + " wrap packet 1")
+
+		let p2: Slice[U8] = [SSH_MSG_CHANNEL_DATA, 0x04u8, 0x05u8]
+		let w2 = MustOk(tx.EncodePacket(p2))
+		t.Equal(tx.SendSeq(), 1u64)
+		let d2 = MustOk(rx.DecodePacket(w2.AsSlice()))
+		t.Equal(rx.RecvSeq(), 1u64)
+		t.Assert(crypto.ConstantTimeEq(d2.AsSlice(), p2), suite.WireName() + " post-wrap packet 2")
+
+		// ChaCha20-Poly1305: tampering encrypted 4-byte length header must fail auth!
+		let w3 = MustOk(tx.EncodePacket(p2))
+		let badHdr = List[U8].WithCapacity(w3.Len())
+		badHdr.AppendSlice(w3.AsSlice())
+		badHdr[0] = badHdr[0] ^ 0x01u8
+		match rx.DecodePacket(badHdr.AsSlice()) {
+			.Ok(_) => t.Fail(suite.WireName() + ": accepted tampered length header")
+			.Err(e) => t.Assert(
+				e.kind == .CryptoError || e.kind == .Protocol || e.kind == .LimitExceeded,
+				suite.WireName() + " tampered header rejected",
+			)
+		}
+		tx.Zeroize()
+		rx.Zeroize()
+	}
+
+	// 3. Volatile Zeroize() clears ephemeral private scalar and DerivedSessionKeys.
+	var eph = MustOk(EphemeralX25519.Generate())
+	eph.Zeroize()
+	let zeros32: Array[U8, 32] = Array.Zero()
+	t.Assert(crypto.ConstantTimeEq(eph.scalar.AsSlice(), zeros32.AsSlice()), "EphemeralX25519 scalar must be zeroized")
+
+	var derived = DerivedSessionKeys{
+		sessionId: [
+			1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8, 16u8,
+			17u8, 18u8, 19u8, 20u8, 21u8, 22u8, 23u8, 24u8, 25u8, 26u8, 27u8, 28u8, 29u8, 30u8,
+			31u8, 32u8,
+		]
+		exchangeHash: [
+			9u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8,
+			9u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8, 9u8,
+		]
+		c2s: MustOk(SshAead.New(.Aes256Gcm, key32.AsSlice(), iv12.AsSlice()))
+		s2c: MustOk(SshAead.New(.Aes256Gcm, key32.AsSlice(), iv12.AsSlice()))
+	}
+	derived.Zeroize()
+	t.Assert(crypto.ConstantTimeEq(derived.sessionId.AsSlice(), zeros32.AsSlice()), "sessionId must be zeroized")
+	t.Assert(crypto.ConstantTimeEq(derived.exchangeHash.AsSlice(), zeros32.AsSlice()), "exchangeHash must be zeroized")
+	t.Equal(derived.c2s.Suite().WireName(), "none")
+	t.Equal(derived.s2c.Suite().WireName(), "none")
+}

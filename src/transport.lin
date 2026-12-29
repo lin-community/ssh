@@ -2,15 +2,19 @@
 //!
 //! Works across all targets (`native`, `x86_64-linux`, `wasm32-wasi`, `js-none`) with zero OS dependencies.
 
+import std.crypto
 import std.rand
 
-/// Sans-IO bidirectional SSH-2 packet framer supporting cleartext handshake and AEAD transport.
+/// Sans-IO bidirectional SSH-2 packet framer supporting cleartext handshake,
+/// OpenSSH strict-KEX (CVE-2023-48795 Terrapin mitigation), and AEAD transport.
 pub struct SshTransport {
 	sendCipher: SshAead
 	recvCipher: SshAead
 	sendSeq: U64
 	recvSeq: U64
 	maxPacketBytes: I64
+	strictKex: Bool = false
+	initialKexDone: Bool = false
 }
 
 def SshTransport {
@@ -22,6 +26,8 @@ def SshTransport {
 			sendSeq: 0u64
 			recvSeq: 0u64
 			maxPacketBytes: MAX_SSH_PACKET_BYTES
+			strictKex: false
+			initialKexDone: false
 		}
 	}
 
@@ -36,7 +42,47 @@ def SshTransport {
 			sendSeq: 0u64
 			recvSeq: 0u64
 			maxPacketBytes: maxBytes
+			strictKex: false
+			initialKexDone: false
 		})
+	}
+
+	/// Enables or disables OpenSSH strict-KEX mode (CVE-2023-48795 Terrapin mitigation).
+	/// When enabled, `ActivateSendCipher` and `ActivateRecvCipher` reset directional sequence numbers
+	/// to `0` upon `SSH_MSG_NEWKEYS`, and `ValidatePreNewKeysMessage` rejects unexpected pre-NEWKEYS packets.
+	pub fun SetStrictKex(var self, enabled: Bool) {
+		self.strictKex = enabled
+	}
+
+	/// Returns whether OpenSSH strict-KEX mode is active on this transport.
+	pub fun IsStrictKex(self) -> Bool {
+		self.strictKex
+	}
+
+	/// Marks the initial key exchange complete (after both directions have exchanged `SSH_MSG_NEWKEYS`).
+	pub fun MarkInitialKexDone(var self) {
+		self.initialKexDone = true
+	}
+
+	/// Enforces OpenSSH strict-KEX pre-NEWKEYS packet restrictions (CVE-2023-48795):
+	/// forbids `SSH_MSG_IGNORE`, `SSH_MSG_DEBUG`, `SSH_MSG_UNIMPLEMENTED`, and any non-KEX message
+	/// before the initial `SSH_MSG_NEWKEYS`.
+	pub fun ValidatePreNewKeysMessage(self, msgType: U8) -> Unit ! SshError {
+		if !self.strictKex || self.initialKexDone {
+			return .Ok(.())
+		}
+		if msgType == SSH_MSG_IGNORE || msgType == SSH_MSG_DEBUG || msgType == SSH_MSG_UNIMPLEMENTED {
+			return .Err(SshError.New(
+				.Protocol,
+				"transport: strict-kex violation: unexpected pre-NEWKEYS ignore/debug/unimplemented message",
+			))
+		}
+		if msgType == SSH_MSG_DISCONNECT || msgType == SSH_MSG_KEXINIT ||
+				msgType == SSH_MSG_NEWKEYS || msgType == SSH_MSG_KEX_ECDH_INIT ||
+				msgType == SSH_MSG_KEX_ECDH_REPLY {
+			return .Ok(.())
+		}
+		.Err(SshError.New(.Protocol, "transport: strict-kex violation: unexpected message type before NEWKEYS"))
 	}
 
 	/// Returns the next outbound 32-bit SSH sequence number (mod 2^32).
@@ -49,18 +95,34 @@ def SshTransport {
 		self.recvSeq
 	}
 
+	/// Sets the outbound sequence number (useful for testing 32-bit wraparound behavior).
+	pub fun SetSendSeqForTest(var self, seq: U64) {
+		self.sendSeq = seq & 0xFFFFFFFFu64
+	}
+
+	/// Sets the inbound sequence number (useful for testing 32-bit wraparound behavior).
+	pub fun SetRecvSeqForTest(var self, seq: U64) {
+		self.recvSeq = seq & 0xFFFFFFFFu64
+	}
+
 	/// Activates outbound encryption after sending `SSH_MSG_NEWKEYS`.
-	/// Zeroizes any previous outbound cipher state.
+	/// Zeroizes any previous outbound cipher state and resets `sendSeq` to `0` under strict-KEX.
 	pub fun ActivateSendCipher(var self, cipher: SshAead) {
 		self.sendCipher.Zeroize()
 		self.sendCipher = cipher
+		if self.strictKex {
+			self.sendSeq = 0u64
+		}
 	}
 
 	/// Activates inbound decryption after receiving `SSH_MSG_NEWKEYS`.
-	/// Zeroizes any previous inbound cipher state.
+	/// Zeroizes any previous inbound cipher state and resets `recvSeq` to `0` under strict-KEX.
 	pub fun ActivateRecvCipher(var self, cipher: SshAead) {
 		self.recvCipher.Zeroize()
 		self.recvCipher = cipher
+		if self.strictKex {
+			self.recvSeq = 0u64
+		}
 	}
 
 	/// Zeroizes both directional ciphers immediately.
@@ -106,6 +168,9 @@ def SshTransport {
 
 		// Assemble packet body: padLen(1) || payload || random padding.
 		let body = List[U8].WithCapacity(pktLen)
+		defer {
+			crypto.Zeroize(body.AsSlice())
+		}
 		body.Push(padLen as U8)
 		body.AppendSlice(payload)
 		match rand.AppendBytes(body, padLen) {
@@ -135,6 +200,7 @@ def SshTransport {
 
 	/// Peeks the total wire frame length (`4 + packet_length + tag_len`) needed from `buf`.
 	/// Returns `.Ok(0)` when fewer than 4 header bytes are available yet.
+	/// Rejects oversized or too-short packet lengths fail-closed BEFORE any allocation.
 	pub fun PeekWireFrameLength(self, buf: Slice[U8]) -> I64 ! SshError {
 		if buf.Len() < 4 {
 			return .Ok(0)
@@ -155,6 +221,9 @@ def SshTransport {
 			return .Err(SshError.New(.Protocol, "transport: wire frame length mismatch"))
 		}
 		let bodyOut = List[U8].WithCapacity(expectedLen)
+		defer {
+			crypto.Zeroize(bodyOut.AsSlice())
+		}
 		try self.recvCipher.OpenPacketInto(bodyOut, self.recvSeq, wireFrame)
 		self.recvSeq = self.recvSeq + 1u64 & 0xFFFFFFFFu64
 
