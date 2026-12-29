@@ -338,3 +338,32 @@ fun TestSftpV3CodecAndPathValidation(t: ^testing.Test) {
 		.Err(e) => ExpectSshErrKind(t, e, .InvalidInput, "NUL path")
 	}
 }
+
+@Test
+fun TestDecodeUserAuthRequestNone(t: ^testing.Test) {
+	// RFC 4252 §5.2: method "none" carries no extra fields after the method name.
+	let pkt = List[U8].WithCapacity(64)
+	pkt.Push(SSH_MSG_USERAUTH_REQUEST)
+	AppendSshString(pkt, "alice")
+	AppendSshString(pkt, "ssh-connection")
+	AppendSshString(pkt, "none")
+
+	let req = MustOk(DecodeUserAuthRequest(pkt.AsSlice()))
+	t.Equal(req.username, "alice")
+	t.Equal(req.service, "ssh-connection")
+	t.Equal(req.method, "none")
+	t.Equal(req.password, "")
+	t.Assert(!req.hasSignature, "none request must not have signature")
+	t.Equal(req.keyAlg, "")
+	t.Equal(req.pubKeyBlob.Len(), 0)
+	t.Equal(req.sigBlob.Len(), 0)
+
+	// Trailing garbage after "none" must still be rejected.
+	let trailing = List[U8].WithCapacity(pkt.Len() + 1)
+	trailing.AppendSlice(pkt.AsSlice())
+	trailing.Push(0u8)
+	match DecodeUserAuthRequest(trailing.AsSlice()) {
+		.Ok(_) => t.Fail("expected Protocol error on trailing bytes in none auth request")
+		.Err(e) => ExpectSshErrKind(t, e, .Protocol, "none auth trailing byte")
+	}
+}

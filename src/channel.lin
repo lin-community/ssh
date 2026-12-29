@@ -117,7 +117,7 @@ pub struct UserAuthRequest {
 	pub sigBlob: List[U8]
 }
 
-/// Decodes an `SSH_MSG_USERAUTH_REQUEST` (supporting `password` and `publickey`).
+/// Decodes an `SSH_MSG_USERAUTH_REQUEST` (supporting `none`, `password`, and `publickey`).
 pub fun DecodeUserAuthRequest(payload: Slice[U8]) -> UserAuthRequest ! SshError {
 	var r = WireReader.New(payload)
 	let msg = try r.ReadU8()
@@ -127,6 +127,19 @@ pub fun DecodeUserAuthRequest(payload: Slice[U8]) -> UserAuthRequest ! SshError 
 	let username = try r.ReadString(256)
 	let service = try r.ReadString(64)
 	let method = try r.ReadString(64)
+	if method == "none" {
+		try r.ExpectEof()
+		return .Ok(UserAuthRequest{
+			username: username
+			service: service
+			method: method
+			password: ""
+			hasSignature: false
+			keyAlg: ""
+			pubKeyBlob: []
+			sigBlob: []
+		})
+	}
 	if method == "password" {
 		let changePw = try r.ReadBool()
 		if changePw {
