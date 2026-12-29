@@ -47,9 +47,50 @@ fun BenchAeadRoundTrip(b: ^testing.Bench, suite: CipherSuite, payloadBytes: I64)
 	(*rx).Zeroize()
 }
 
+fun BenchAeadRoundTripInto(b: ^testing.Bench, suite: CipherSuite, payloadBytes: I64) {
+	let keyLen = suite.KeyLen()
+	let ivLen = suite.IvLen()
+	let key = List[U8].WithCapacity(keyLen)
+	var i: I64 = 0
+	for i < keyLen {
+		key.Push((i + 1) as U8)
+		i += 1
+	}
+	let iv = List[U8].WithCapacity(ivLen)
+	i = 0
+	for i < ivLen {
+		iv.Push((i + 17) as U8)
+		i += 1
+	}
+	var tx0 = SshTransport.New()
+	var rx0 = SshTransport.New()
+	tx0.ActivateSendCipher(MustOk(SshAead.New(suite, key.AsSlice(), iv.AsSlice())))
+	rx0.ActivateRecvCipher(MustOk(SshAead.New(suite, key.AsSlice(), iv.AsSlice())))
+	let tx = box tx0
+	let rx = box rx0
+	let payload = MakeBenchPayload(payloadBytes)
+	let wireBuf = List[U8].WithCapacity(payloadBytes + 64)
+	let txScratch = List[U8].WithCapacity(payloadBytes + 64)
+	let rxScratch = List[U8].WithCapacity(payloadBytes + 64)
+	let outBuf = List[U8].WithCapacity(payloadBytes + 64)
+	b.SetBytes(payloadBytes)
+	b.Iter { =>
+		MustOk((*tx).EncodePacketWithScratch(wireBuf, txScratch, payload.AsSlice()))
+		MustOk((*rx).DecodePacketInto(outBuf, rxScratch, wireBuf.AsSlice()))
+		b.Keep(outBuf.Len())
+	}
+	(*tx).Zeroize()
+	(*rx).Zeroize()
+}
+
 @Bench
 fun BenchAes256GcmPacket1KB(b: ^testing.Bench) {
 	BenchAeadRoundTrip(b, .Aes256Gcm, 1024)
+}
+
+@Bench
+fun BenchAes256GcmPacketInto1KB(b: ^testing.Bench) {
+	BenchAeadRoundTripInto(b, .Aes256Gcm, 1024)
 }
 
 @Bench
@@ -58,13 +99,28 @@ fun BenchAes256GcmPacket16KB(b: ^testing.Bench) {
 }
 
 @Bench
+fun BenchAes256GcmPacketInto16KB(b: ^testing.Bench) {
+	BenchAeadRoundTripInto(b, .Aes256Gcm, 16384)
+}
+
+@Bench
 fun BenchChaCha20Poly1305Packet1KB(b: ^testing.Bench) {
 	BenchAeadRoundTrip(b, .ChaCha20Poly1305, 1024)
 }
 
 @Bench
+fun BenchChaCha20Poly1305PacketInto1KB(b: ^testing.Bench) {
+	BenchAeadRoundTripInto(b, .ChaCha20Poly1305, 1024)
+}
+
+@Bench
 fun BenchChaCha20Poly1305Packet16KB(b: ^testing.Bench) {
 	BenchAeadRoundTrip(b, .ChaCha20Poly1305, 16384)
+}
+
+@Bench
+fun BenchChaCha20Poly1305PacketInto16KB(b: ^testing.Bench) {
+	BenchAeadRoundTripInto(b, .ChaCha20Poly1305, 16384)
 }
 
 @Bench
@@ -86,6 +142,22 @@ fun BenchSftpWriteFrame4KB(b: ^testing.Bench) {
 	b.Iter { =>
 		let frame = MustOk(EncodeSftpWrite(1u32, handle.AsSlice(), 0u64, chunk.AsSlice()))
 		let dec = match MustOk(TryDecodeSftpFrame(frame.AsSlice())) {
+			.Some(f) => f.consumed
+			.None => 0
+		}
+		b.Keep(dec)
+	}
+}
+
+@Bench
+fun BenchSftpWriteFrameInto4KB(b: ^testing.Bench) {
+	let handle: List[U8] = [b'h', b'1', b'2', b'3']
+	let chunk = MakeBenchPayload(4096)
+	let frameBuf = List[U8].WithCapacity(4200)
+	b.SetBytes(4096)
+	b.Iter { =>
+		MustOk(EncodeSftpWriteInto(frameBuf, 1u32, handle.AsSlice(), 0u64, chunk.AsSlice()))
+		let dec = match MustOk(TryDecodeSftpFrameSpan(frameBuf.AsSlice())) {
 			.Some(f) => f.consumed
 			.None => 0
 		}

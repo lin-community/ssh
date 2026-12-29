@@ -554,3 +554,99 @@ fun TestStrictKexTerrapinAndSeqWrapAndVolatileZeroize(t: ^testing.Test) {
 	t.Equal(derived.c2s.Suite().WireName(), "none")
 	t.Equal(derived.s2c.Suite().WireName(), "none")
 }
+
+@Test
+fun TestZeroAllocTransportAndSftpSpanParityAndAdversarial(t: ^testing.Test) {
+	// 1. Exercise EncodePacketWithScratch + DecodePacketInto across both AEAD suites and sizes
+	// covering sub-block, 1-block, 3-block+tail, exact 4-block SIMD, and multi-SIMD+scalar+tail.
+	let sizes: List[I64] = [4, 59, 64, 211, 256, 1000, 4096]
+	let suites: List[CipherSuite] = [.Aes256Gcm, .ChaCha20Poly1305]
+	let wireBuf = List[U8].WithCapacity(4200)
+	let txScratch = List[U8].WithCapacity(4200)
+	let rxScratch = List[U8].WithCapacity(4200)
+	let outBuf = List[U8].WithCapacity(4200)
+
+	var si: I64 = 0
+	for si < suites.Len() {
+		let suite = suites[si]
+		let key = List[U8].WithCapacity(suite.KeyLen())
+		var ki: I64 = 0
+		for ki < suite.KeyLen() {
+			key.Push((ki * 11 + 5 & 0xFF) as U8)
+			ki += 1
+		}
+		let iv = List[U8].WithCapacity(suite.IvLen())
+		var ii: I64 = 0
+		for ii < suite.IvLen() {
+			iv.Push((ii * 7 + 3 & 0xFF) as U8)
+			ii += 1
+		}
+		var tx = SshTransport.New()
+		var rx = SshTransport.New()
+		tx.ActivateSendCipher(MustOk(SshAead.New(suite, key.AsSlice(), iv.AsSlice())))
+		rx.ActivateRecvCipher(MustOk(SshAead.New(suite, key.AsSlice(), iv.AsSlice())))
+
+		var szIdx: I64 = 0
+		for szIdx < sizes.Len() {
+			let sz = sizes[szIdx]
+			let payload = List[U8].WithCapacity(sz)
+			var bi: I64 = 0
+			for bi < sz {
+				payload.Push((bi * 37 + szIdx + 1 & 0xFF) as U8)
+				bi += 1
+			}
+			MustOk(tx.EncodePacketWithScratch(wireBuf, txScratch, payload.AsSlice()))
+			t.Equal(txScratch.Len(), 0)
+			MustOk(rx.DecodePacketInto(outBuf, rxScratch, wireBuf.AsSlice()))
+			t.Equal(rxScratch.Len(), 0)
+			t.Equal(outBuf.Len(), sz)
+			t.Assert(
+				crypto.ConstantTimeEq(outBuf.AsSlice(), payload.AsSlice()),
+				suite.WireName() + " size=" + sz.ToString(),
+			)
+			szIdx += 1
+		}
+
+		// Tampered tag rejected fail-closed by DecodePacketInto
+		let probe: Slice[U8] = [SSH_MSG_CHANNEL_DATA, 0xAAu8, 0xBBu8, 0xCCu8]
+		MustOk(tx.EncodePacketWithScratch(wireBuf, txScratch, probe))
+		wireBuf[wireBuf.Len() - 1] = wireBuf[wireBuf.Len() - 1] ^ 0x01u8
+		match rx.DecodePacketInto(outBuf, rxScratch, wireBuf.AsSlice()) {
+			.Ok(_) => t.Fail(suite.WireName() + ": DecodePacketInto accepted tampered tag")
+			.Err(e) => t.Equal(e.kind, .CryptoError)
+		}
+
+		tx.Zeroize()
+		rx.Zeroize()
+		si += 1
+	}
+
+	// 2. EncodeSftpWriteInto + TryDecodeSftpFrameSpan parity and adversarial checks
+	let handle: List[U8] = [b'f', b'd', b'0', b'1']
+	let chunk = "sftp-zero-alloc-payload-0123456789".Bytes()
+	let sftpBuf = List[U8].WithCapacity(128)
+	MustOk(EncodeSftpWriteInto(sftpBuf, 99u32, handle.AsSlice(), 4096u64, chunk))
+	let legacy = MustOk(EncodeSftpWrite(99u32, handle.AsSlice(), 4096u64, chunk))
+	t.Assert(crypto.ConstantTimeEq(sftpBuf.AsSlice(), legacy.AsSlice()))
+
+	match MustOk(TryDecodeSftpFrameSpan(sftpBuf.AsSlice())) {
+		.Some(sp) => {
+			t.Equal(sp.bodyStart, 4)
+			t.Equal(sp.bodyLen, sftpBuf.Len() - 4)
+			t.Equal(sp.consumed, sftpBuf.Len())
+			t.Equal(sftpBuf[sp.bodyStart], SSH_FXP_WRITE)
+		}
+		.None => t.Fail("expected complete SFTP span")
+	}
+
+	// Partial frame returns .Ok(.None)
+	let partial = MustOk(TryDecodeSftpFrameSpan(sftpBuf.AsSlice()[0..sftpBuf.Len() - 1]))
+	t.Assert(partial.IsNone())
+
+	// Oversized length rejected fail-closed with LimitExceeded
+	let bomb: Array[U8, 4] = [0x10u8, 0x00u8, 0x00u8, 0x00u8]
+	match TryDecodeSftpFrameSpan(bomb.AsSlice()) {
+		.Ok(_) => t.Fail("expected LimitExceeded for SFTP bomb")
+		.Err(e) => t.Equal(e.kind, .LimitExceeded)
+	}
+}

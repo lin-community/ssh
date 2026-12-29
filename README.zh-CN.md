@@ -9,7 +9,8 @@
 ## 安全设计
 
 - **强制 Fail-Closed `known_hosts`**：默认严禁盲目信任（无盲目 TOFU）。未知主机返回 `SshErrorKind.HostKeyUnknown`，主机公钥变更（MITM）立即返回 `SshErrorKind.HostKeyMismatch`。
-- **仅支持现代 AEAD 加密套件**：支持 `aes256-gcm@openssh.com`（复用 `std.crypto.AesGcm` 硬件加速）与 `chacha20-poly1305@openssh.com`（纯常数时间 ARX + 26-bit limb Poly1305，零秘密索引查表）。认证标签在解密前严格经 `std.crypto.ConstantTimeEq` 校验。
+- **仅支持现代 AEAD 加密套件**：支持 `aes256-gcm@openssh.com`（复用 `std.crypto.AesGcm` 硬件加速）与 `chacha20-poly1305@openssh.com`（4 路 `core.simd.U32x4` 纯常数时间 ARX + 26-bit limb Poly1305，零秘密索引查表）。认证标签在解密前严格经 `std.crypto.ConstantTimeEq` 校验。
+- **零分配传输与 SFTP 编解码**：提供可复用缓冲的 `SshTransport.EncodePacketWithScratch` / `DecodePacketInto`（自动易失清零 scratch 缓冲）、单遍 SFTP v3 编码以及零分配 `EncodeSftpWriteInto` / `TryDecodeSftpFrameSpan`（`SftpFrameSpan`）。
 - **密钥交换与主机验签**：`curve25519-sha256` + `ssh-ed25519`，显式拦截 Ed25519 小阶点公钥与全零/低阶 X25519 共享密钥。
 - **敏感内存清零**：临时标量、共享密钥、派生密钥缓冲、认证报文与 AEAD 密钥表在关闭或作用域结束时显式调用 `std.crypto.Zeroize()` / `.Zeroize()` 清零。
 - **有界防炸弹解码**：全部线协议解析采用无溢出减法边界与硬上限（`MAX_SSH_PACKET_BYTES = 256 KiB`、`MAX_SFTP_PACKET_BYTES = 256 KiB`）。
@@ -43,6 +44,26 @@ fun Example(knownHostsText: String, clientEd25519Seed: Array[U8, 32]) -> Unit ! 
 	.Ok(.())
 }
 ```
+
+## 性能基准（Benchmarks）
+
+在 Apple M6（`aarch64-macos`，`Lin 0.22.0-rc.1`）下使用 `lin bench . --samples 5 --time 200ms` 实测，对比 `0.1.1` 基线与 `0.1.2`（4 路 `core.simd.U32x4` 常数时间 OpenSSH ChaCha20、零 GC pin 大端 `wire.lin`、单遍 SFTP 封帧与零分配 `*Into` / span 编解码）：
+
+| 基准项 | `0.1.1` 中位数 | `0.1.2` 中位数 | `0.1.2` 吞吐 | `0.1.2` 分配 | 加速比 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `BenchChaCha20Poly1305Packet1KB` | `45.4 us` | `16.2 us` | `60.3 MB/s` | `4.9 KB / 8` | `2.80×` |
+| `BenchChaCha20Poly1305PacketInto1KB`（零分配） | `45.4 us`* | `15.0 us` | `65.1 MB/s` | `0 B / 0` | `3.03×` |
+| `BenchChaCha20Poly1305Packet16KB` | `581.9 us` | `123.5 us` | `126.5 MB/s` | `64.3 KB / 8` | `4.71×` |
+| `BenchChaCha20Poly1305PacketInto16KB`（零分配） | `581.9 us`* | `111.4 us` | `140.3 MB/s` | `0 B / 0` | `5.22×` |
+| `BenchAes256GcmPacket1KB` | `6.1 us` | `6.2 us` | `158.6 MB/s` | `4.9 KB / 8` | `0.98×` |
+| `BenchAes256GcmPacketInto1KB`（零分配） | `6.1 us`* | `5.2 us` | `189.1 MB/s` | `0 B / 0` | `1.17×` |
+| `BenchAes256GcmPacket16KB` | `61.2 us` | `63.4 us` | `246.6 MB/s` | `64.3 KB / 8` | `0.97×` |
+| `BenchAes256GcmPacketInto16KB`（零分配） | `61.2 us`* | `59.9 us` | `260.8 MB/s` | `0 B / 0` | `1.02×` |
+| `BenchWireKexInitRoundTrip` | `5.5 us` | `5.1 us` | `-` | `2.0 KB / 32` | `1.08×` |
+| `BenchSftpWriteFrame4KB` | `2.8 us` | `2.0 us` | `1.92 GB/s` | `8.1 KB / 4` | `1.40×` |
+| `BenchSftpWriteFrameInto4KB`（零分配） | `2.8 us`* | `364.8 ns` | `10.46 GB/s` | `0 B / 0` | `7.68×` |
+
+*\*与 `0.1.1` 同负载大小的分配式往返基线对比。*
 
 ## 许可证
 

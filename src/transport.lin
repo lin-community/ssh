@@ -162,9 +162,14 @@ def SshTransport {
 			return .Err(SshError.New(.LimitExceeded, "transport: encoded packet exceeds limit"))
 		}
 
-		// Assemble 4-byte BE length header.
-		let lenBuf = List[U8].WithCapacity(4)
-		AppendU32BE(lenBuf, pktLen as U32)
+		// Assemble 4-byte BE length header on the stack (zero heap allocation).
+		let pktLenU32 = pktLen as U32
+		let lenArr: Array[U8, 4] = [
+			((pktLenU32 >> 24u32) & 0xFFu32) as U8,
+			((pktLenU32 >> 16u32) & 0xFFu32) as U8,
+			((pktLenU32 >> 8u32) & 0xFFu32) as U8,
+			(pktLenU32 & 0xFFu32) as U8,
+		]
 
 		// Assemble packet body: padLen(1) || payload || random padding.
 		let body = List[U8].WithCapacity(pktLen)
@@ -186,7 +191,68 @@ def SshTransport {
 		}
 
 		let seq = self.sendSeq
-		try self.sendCipher.SealPacketInto(out, seq, lenBuf.AsSlice(), body.AsSlice())
+		try self.sendCipher.SealPacketInto(out, seq, lenArr.AsSlice(), body.AsSlice())
+		self.sendSeq = self.sendSeq + 1u64 & 0xFFFFFFFFu64
+		.Ok(.())
+	}
+
+	/// Zero-allocation packet encoder reusing caller-owned `out` and `scratch` buffers
+	/// (`out` and `scratch` are cleared before use, and `scratch` is volatile-zeroized before returning).
+	pub fun EncodePacketWithScratch(var self, out: List[U8], scratch: List[U8], payload: Slice[U8]) -> Unit ! SshError {
+		let payloadLen = payload.Len()
+		if payloadLen == 0 {
+			return .Err(SshError.New(.InvalidInput, "transport: SSH packet payload must not be empty"))
+		}
+		if payloadLen > self.maxPacketBytes - 32 {
+			return .Err(SshError.New(.LimitExceeded, "transport: payload exceeds maximum packet size"))
+		}
+		let suite = self.sendCipher.Suite()
+		let blockSize: I64 = match suite {
+			.Aes256Gcm => 16
+			.ChaCha20Poly1305 => 8
+			.None => 8
+		}
+		let basis: I64 = match suite {
+			.None => 4 + 1 + payloadLen
+			.Aes256Gcm => 1 + payloadLen
+			.ChaCha20Poly1305 => 1 + payloadLen
+		}
+		var padLen = blockSize - basis % blockSize
+		if padLen < 4 {
+			padLen += blockSize
+		}
+		let pktLen = 1 + payloadLen + padLen
+		if pktLen > self.maxPacketBytes {
+			return .Err(SshError.New(.LimitExceeded, "transport: encoded packet exceeds limit"))
+		}
+		let pktLenU32 = pktLen as U32
+		let lenArr: Array[U8, 4] = [
+			((pktLenU32 >> 24u32) & 0xFFu32) as U8,
+			((pktLenU32 >> 16u32) & 0xFFu32) as U8,
+			((pktLenU32 >> 8u32) & 0xFFu32) as U8,
+			(pktLenU32 & 0xFFu32) as U8,
+		]
+		out.Clear()
+		scratch.Clear()
+		scratch.Reserve(pktLen)
+		defer {
+			crypto.Zeroize(scratch.AsSlice())
+			scratch.Clear()
+		}
+		scratch.Push(padLen as U8)
+		scratch.AppendSlice(payload)
+		match rand.AppendBytes(scratch, padLen) {
+			.Ok(_) => {}
+			.Err(_) => {
+				var pi: I64 = 0
+				for pi < padLen {
+					scratch.Push(0u8)
+					pi += 1
+				}
+			}
+		}
+		let seq = self.sendSeq
+		try self.sendCipher.SealPacketInto(out, seq, lenArr.AsSlice(), scratch.AsSlice())
 		self.sendSeq = self.sendSeq + 1u64 & 0xFFFFFFFFu64
 		.Ok(.())
 	}
@@ -211,6 +277,40 @@ def SshTransport {
 			return .Err(SshError.New(.LimitExceeded, "transport: peer packet_length out of bounds"))
 		}
 		.Ok(4 + pktLen + self.recvCipher.Suite().TagLen())
+	}
+
+	/// Zero-allocation packet decoder reusing caller-owned `out` and `scratch` buffers
+	/// (`out` and `scratch` are cleared before use, and `scratch` is volatile-zeroized before returning).
+	pub fun DecodePacketInto(var self, out: List[U8], scratch: List[U8], wireFrame: Slice[U8]) -> Unit ! SshError {
+		let expectedLen = try self.PeekWireFrameLength(wireFrame)
+		if expectedLen <= 0 || wireFrame.Len() != expectedLen {
+			return .Err(SshError.New(.Protocol, "transport: wire frame length mismatch"))
+		}
+		out.Clear()
+		scratch.Clear()
+		scratch.Reserve(expectedLen)
+		defer {
+			crypto.Zeroize(scratch.AsSlice())
+			scratch.Clear()
+		}
+		try self.recvCipher.OpenPacketInto(scratch, self.recvSeq, wireFrame)
+		self.recvSeq = self.recvSeq + 1u64 & 0xFFFFFFFFu64
+
+		let bodyLen = scratch.Len()
+		if bodyLen < 5 {
+			return .Err(SshError.New(.Protocol, "transport: decrypted packet body too short"))
+		}
+		let padLen = scratch[0] as I64
+		if padLen < 4 || padLen >= bodyLen {
+			return .Err(SshError.New(.Protocol, "transport: invalid SSH packet padding length"))
+		}
+		let payloadLen = bodyLen - 1 - padLen
+		if payloadLen <= 0 {
+			return .Err(SshError.New(.Protocol, "transport: empty SSH packet payload"))
+		}
+		out.Reserve(payloadLen)
+		out.AppendSlice(scratch.AsSlice()[1..1 + payloadLen])
+		.Ok(.())
 	}
 
 	/// Authenticates and decodes one complete wire frame (`wireFrame.Len() == PeekWireFrameLength(...)`)

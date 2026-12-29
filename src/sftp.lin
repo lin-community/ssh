@@ -171,6 +171,30 @@ pub struct SftpDecodedFrame {
 	pub consumed: I64
 }
 
+/// Zero-copy span descriptor for a length-prefixed SFTP v3 frame inside `buf`.
+pub struct SftpFrameSpan {
+	pub bodyStart: I64
+	pub bodyLen: I64
+	pub consumed: I64
+}
+
+/// Zero-allocation SFTP frame parser returning `.Ok(.None)` if more bytes are needed or
+/// `.Ok(.Some(span))` pointing directly into `buf[4..4 + bodyLen]`.
+pub fun TryDecodeSftpFrameSpan(buf: Slice[U8]) -> ?SftpFrameSpan ! SshError {
+	if buf.Len() < 4 {
+		return .Ok(.None)
+	}
+	let pktLenU32 = try ReadU32BE(buf, 0)
+	let pktLen = pktLenU32 as I64
+	if pktLen < 1 || pktLen > MAX_SFTP_PACKET_BYTES {
+		return .Err(SshError.New(.LimitExceeded, "sftp: incoming packet length out of bounds"))
+	}
+	if buf.Len() - 4 < pktLen {
+		return .Ok(.None)
+	}
+	.Ok(.Some(SftpFrameSpan{ bodyStart: 4; bodyLen: pktLen; consumed: 4 + pktLen }))
+}
+
 /// Attempts to decode one length-prefixed SFTP frame from `buf`.
 pub fun TryDecodeSftpFrame(buf: Slice[U8]) -> ?SftpDecodedFrame ! SshError {
 	if buf.Len() < 4 {
@@ -187,6 +211,19 @@ pub fun TryDecodeSftpFrame(buf: Slice[U8]) -> ?SftpDecodedFrame ! SshError {
 	let body = List[U8].WithCapacity(pktLen)
 	body.AppendSlice(buf[4..4 + pktLen])
 	.Ok(.Some(SftpDecodedFrame{ body: body; consumed: 4 + pktLen }))
+}
+
+fun FinalizeSftpFrameInPlace(out: List[U8]) -> List[U8] ! SshError {
+	let bodyLen = out.Len() - 4
+	if bodyLen <= 0 || bodyLen > MAX_SFTP_PACKET_BYTES {
+		return .Err(SshError.New(.LimitExceeded, "sftp: packet body length out of bounds"))
+	}
+	let u = bodyLen as U32
+	out[0] = ((u >> 24u32) & 0xFFu32) as U8
+	out[1] = ((u >> 16u32) & 0xFFu32) as U8
+	out[2] = ((u >> 8u32) & 0xFFu32) as U8
+	out[3] = (u & 0xFFu32) as U8
+	.Ok(out)
 }
 
 /// Encodes `SSH_FXP_INIT` (version 3).
@@ -210,128 +247,195 @@ pub fun EncodeSftpVersion(version: U32) -> List[U8] {
 /// Encodes `SSH_FXP_OPEN` request.
 pub fun EncodeSftpOpen(reqId: U32, path: String, pflags: U32, attrs: SftpAttrs) -> List[U8] ! SshError {
 	try ValidateSftpPath(path)
-	let body = List[U8].WithCapacity(32 + path.Len())
-	body.Push(SSH_FXP_OPEN)
-	AppendU32BE(body, reqId)
-	AppendSshString(body, path)
-	AppendU32BE(body, pflags)
-	attrs.EncodeInto(body)
-	FrameSftpPacket(body.AsSlice())
+	let out = List[U8].WithCapacity(36 + path.Len())
+	AppendU32BE(out, 0u32)
+	out.Push(SSH_FXP_OPEN)
+	AppendU32BE(out, reqId)
+	AppendSshString(out, path)
+	AppendU32BE(out, pflags)
+	attrs.EncodeInto(out)
+	FinalizeSftpFrameInPlace(out)
 }
 
 /// Encodes `SSH_FXP_CLOSE` request.
 pub fun EncodeSftpClose(reqId: U32, handle: Slice[U8]) -> List[U8] ! SshError {
-	let body = List[U8].WithCapacity(9 + handle.Len())
-	body.Push(SSH_FXP_CLOSE)
-	AppendU32BE(body, reqId)
-	AppendSshBytes(body, handle)
-	FrameSftpPacket(body.AsSlice())
+	let bodyLen = 9 + handle.Len()
+	if bodyLen > MAX_SFTP_PACKET_BYTES {
+		return .Err(SshError.New(.LimitExceeded, "sftp: packet body length out of bounds"))
+	}
+	let out = List[U8].WithCapacity(4 + bodyLen)
+	AppendU32BE(out, bodyLen as U32)
+	out.Push(SSH_FXP_CLOSE)
+	AppendU32BE(out, reqId)
+	AppendSshBytes(out, handle)
+	.Ok(out)
 }
 
 /// Encodes `SSH_FXP_READ` request.
 pub fun EncodeSftpRead(reqId: U32, handle: Slice[U8], offset: U64, len: U32) -> List[U8] ! SshError {
-	let body = List[U8].WithCapacity(21 + handle.Len())
-	body.Push(SSH_FXP_READ)
-	AppendU32BE(body, reqId)
-	AppendSshBytes(body, handle)
-	AppendU64BE(body, offset)
-	AppendU32BE(body, len)
-	FrameSftpPacket(body.AsSlice())
+	let bodyLen = 21 + handle.Len()
+	if bodyLen > MAX_SFTP_PACKET_BYTES {
+		return .Err(SshError.New(.LimitExceeded, "sftp: packet body length out of bounds"))
+	}
+	let out = List[U8].WithCapacity(4 + bodyLen)
+	AppendU32BE(out, bodyLen as U32)
+	out.Push(SSH_FXP_READ)
+	AppendU32BE(out, reqId)
+	AppendSshBytes(out, handle)
+	AppendU64BE(out, offset)
+	AppendU32BE(out, len)
+	.Ok(out)
 }
 
-/// Encodes `SSH_FXP_WRITE` request.
+/// Zero-allocation `SSH_FXP_WRITE` encoder writing directly into cleared reusable buffer `out`.
+pub fun EncodeSftpWriteInto(
+	out: List[U8],
+	reqId: U32,
+	handle: Slice[U8],
+	offset: U64,
+	data: Slice[U8],
+) -> Unit ! SshError {
+	let bodyLen = 21 + handle.Len() + data.Len()
+	if bodyLen > MAX_SFTP_PACKET_BYTES {
+		return .Err(SshError.New(.LimitExceeded, "sftp: packet body length out of bounds"))
+	}
+	out.Clear()
+	out.Reserve(4 + bodyLen)
+	AppendU32BE(out, bodyLen as U32)
+	out.Push(SSH_FXP_WRITE)
+	AppendU32BE(out, reqId)
+	AppendSshBytes(out, handle)
+	AppendU64BE(out, offset)
+	AppendSshBytes(out, data)
+	.Ok(.())
+}
+
+/// Encodes `SSH_FXP_WRITE` request in a single buffer allocation (no double copy).
 pub fun EncodeSftpWrite(reqId: U32, handle: Slice[U8], offset: U64, data: Slice[U8]) -> List[U8] ! SshError {
-	let body = List[U8].WithCapacity(21 + handle.Len() + data.Len())
-	body.Push(SSH_FXP_WRITE)
-	AppendU32BE(body, reqId)
-	AppendSshBytes(body, handle)
-	AppendU64BE(body, offset)
-	AppendSshBytes(body, data)
-	FrameSftpPacket(body.AsSlice())
+	let bodyLen = 21 + handle.Len() + data.Len()
+	if bodyLen > MAX_SFTP_PACKET_BYTES {
+		return .Err(SshError.New(.LimitExceeded, "sftp: packet body length out of bounds"))
+	}
+	let out = List[U8].WithCapacity(4 + bodyLen)
+	AppendU32BE(out, bodyLen as U32)
+	out.Push(SSH_FXP_WRITE)
+	AppendU32BE(out, reqId)
+	AppendSshBytes(out, handle)
+	AppendU64BE(out, offset)
+	AppendSshBytes(out, data)
+	.Ok(out)
 }
 
 /// Encodes `SSH_FXP_STAT` / `SSH_FXP_LSTAT` / `SSH_FXP_OPENDIR` / `SSH_FXP_REMOVE` / `SSH_FXP_RMDIR`.
 pub fun EncodeSftpPathRequest(pktType: U8, reqId: U32, path: String) -> List[U8] ! SshError {
 	try ValidateSftpPath(path)
-	let body = List[U8].WithCapacity(9 + path.Len())
-	body.Push(pktType)
-	AppendU32BE(body, reqId)
-	AppendSshString(body, path)
-	FrameSftpPacket(body.AsSlice())
+	let bodyLen = 9 + path.Len()
+	if bodyLen > MAX_SFTP_PACKET_BYTES {
+		return .Err(SshError.New(.LimitExceeded, "sftp: packet body length out of bounds"))
+	}
+	let out = List[U8].WithCapacity(4 + bodyLen)
+	AppendU32BE(out, bodyLen as U32)
+	out.Push(pktType)
+	AppendU32BE(out, reqId)
+	AppendSshString(out, path)
+	.Ok(out)
 }
 
 /// Encodes `SSH_FXP_MKDIR` request.
 pub fun EncodeSftpMkdir(reqId: U32, path: String, attrs: SftpAttrs) -> List[U8] ! SshError {
 	try ValidateSftpPath(path)
-	let body = List[U8].WithCapacity(24 + path.Len())
-	body.Push(SSH_FXP_MKDIR)
-	AppendU32BE(body, reqId)
-	AppendSshString(body, path)
-	attrs.EncodeInto(body)
-	FrameSftpPacket(body.AsSlice())
+	let out = List[U8].WithCapacity(28 + path.Len())
+	AppendU32BE(out, 0u32)
+	out.Push(SSH_FXP_MKDIR)
+	AppendU32BE(out, reqId)
+	AppendSshString(out, path)
+	attrs.EncodeInto(out)
+	FinalizeSftpFrameInPlace(out)
 }
 
 /// Encodes `SSH_FXP_READDIR` request.
 pub fun EncodeSftpReadDir(reqId: U32, handle: Slice[U8]) -> List[U8] ! SshError {
-	let body = List[U8].WithCapacity(9 + handle.Len())
-	body.Push(SSH_FXP_READDIR)
-	AppendU32BE(body, reqId)
-	AppendSshBytes(body, handle)
-	FrameSftpPacket(body.AsSlice())
+	let bodyLen = 9 + handle.Len()
+	if bodyLen > MAX_SFTP_PACKET_BYTES {
+		return .Err(SshError.New(.LimitExceeded, "sftp: packet body length out of bounds"))
+	}
+	let out = List[U8].WithCapacity(4 + bodyLen)
+	AppendU32BE(out, bodyLen as U32)
+	out.Push(SSH_FXP_READDIR)
+	AppendU32BE(out, reqId)
+	AppendSshBytes(out, handle)
+	.Ok(out)
 }
 
 /// Encodes `SSH_FXP_STATUS` response.
 pub fun EncodeSftpStatus(reqId: U32, code: U32, message: String) -> List[U8] ! SshError {
-	let body = List[U8].WithCapacity(20 + message.Len())
-	body.Push(SSH_FXP_STATUS)
-	AppendU32BE(body, reqId)
-	AppendU32BE(body, code)
-	AppendSshString(body, message)
-	AppendSshString(body, "en")
-	FrameSftpPacket(body.AsSlice())
+	let bodyLen = 19 + message.Len()
+	if bodyLen > MAX_SFTP_PACKET_BYTES {
+		return .Err(SshError.New(.LimitExceeded, "sftp: packet body length out of bounds"))
+	}
+	let out = List[U8].WithCapacity(4 + bodyLen)
+	AppendU32BE(out, bodyLen as U32)
+	out.Push(SSH_FXP_STATUS)
+	AppendU32BE(out, reqId)
+	AppendU32BE(out, code)
+	AppendSshString(out, message)
+	AppendSshString(out, "en")
+	.Ok(out)
 }
 
 /// Encodes `SSH_FXP_HANDLE` response.
 pub fun EncodeSftpHandle(reqId: U32, handle: Slice[U8]) -> List[U8] ! SshError {
-	let body = List[U8].WithCapacity(9 + handle.Len())
-	body.Push(SSH_FXP_HANDLE)
-	AppendU32BE(body, reqId)
-	AppendSshBytes(body, handle)
-	FrameSftpPacket(body.AsSlice())
+	let bodyLen = 9 + handle.Len()
+	if bodyLen > MAX_SFTP_PACKET_BYTES {
+		return .Err(SshError.New(.LimitExceeded, "sftp: packet body length out of bounds"))
+	}
+	let out = List[U8].WithCapacity(4 + bodyLen)
+	AppendU32BE(out, bodyLen as U32)
+	out.Push(SSH_FXP_HANDLE)
+	AppendU32BE(out, reqId)
+	AppendSshBytes(out, handle)
+	.Ok(out)
 }
 
 /// Encodes `SSH_FXP_DATA` response.
 pub fun EncodeSftpData(reqId: U32, data: Slice[U8]) -> List[U8] ! SshError {
-	let body = List[U8].WithCapacity(9 + data.Len())
-	body.Push(SSH_FXP_DATA)
-	AppendU32BE(body, reqId)
-	AppendSshBytes(body, data)
-	FrameSftpPacket(body.AsSlice())
+	let bodyLen = 9 + data.Len()
+	if bodyLen > MAX_SFTP_PACKET_BYTES {
+		return .Err(SshError.New(.LimitExceeded, "sftp: packet body length out of bounds"))
+	}
+	let out = List[U8].WithCapacity(4 + bodyLen)
+	AppendU32BE(out, bodyLen as U32)
+	out.Push(SSH_FXP_DATA)
+	AppendU32BE(out, reqId)
+	AppendSshBytes(out, data)
+	.Ok(out)
 }
 
 /// Encodes `SSH_FXP_ATTRS` response.
 pub fun EncodeSftpAttrsResp(reqId: U32, attrs: SftpAttrs) -> List[U8] ! SshError {
-	let body = List[U8].WithCapacity(40)
-	body.Push(SSH_FXP_ATTRS)
-	AppendU32BE(body, reqId)
-	attrs.EncodeInto(body)
-	FrameSftpPacket(body.AsSlice())
+	let out = List[U8].WithCapacity(44)
+	AppendU32BE(out, 0u32)
+	out.Push(SSH_FXP_ATTRS)
+	AppendU32BE(out, reqId)
+	attrs.EncodeInto(out)
+	FinalizeSftpFrameInPlace(out)
 }
 
 /// Encodes `SSH_FXP_NAME` response.
 pub fun EncodeSftpName(reqId: U32, entries: Slice[SftpDirEntry]) -> List[U8] ! SshError {
-	let body = List[U8].WithCapacity(16 + entries.Len() * 64)
-	body.Push(SSH_FXP_NAME)
-	AppendU32BE(body, reqId)
-	AppendU32BE(body, entries.Len() as U32)
+	let out = List[U8].WithCapacity(20 + entries.Len() * 64)
+	AppendU32BE(out, 0u32)
+	out.Push(SSH_FXP_NAME)
+	AppendU32BE(out, reqId)
+	AppendU32BE(out, entries.Len() as U32)
 	var i: I64 = 0
 	for i < entries.Len() {
-		AppendSshString(body, entries[i].filename)
-		AppendSshString(body, entries[i].longname)
-		entries[i].attrs.EncodeInto(body)
+		AppendSshString(out, entries[i].filename)
+		AppendSshString(out, entries[i].longname)
+		entries[i].attrs.EncodeInto(out)
 		i += 1
 	}
-	FrameSftpPacket(body.AsSlice())
+	FinalizeSftpFrameInPlace(out)
 }
 
 /// Decoded `SSH_FXP_STATUS` fields.

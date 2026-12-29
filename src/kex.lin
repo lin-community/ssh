@@ -177,9 +177,8 @@ pub fun EncodeKexInit(k: KexInit) -> List[U8] {
 	AppendNameList(out, k.macS2c.AsSlice())
 	AppendNameList(out, k.compC2s.AsSlice())
 	AppendNameList(out, k.compS2c.AsSlice())
-	let emptyLangs: List[String] = []
-	AppendNameList(out, emptyLangs.AsSlice())
-	AppendNameList(out, emptyLangs.AsSlice())
+	AppendU32BE(out, 0u32)
+	AppendU32BE(out, 0u32)
 	out.Push(if k.firstKexPacketFollows { 1u8 } else { 0u8 })
 	AppendU32BE(out, 0u32)
 	out
