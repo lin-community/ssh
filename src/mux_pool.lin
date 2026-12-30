@@ -1,0 +1,496 @@
+//! Thread-safe SSH multiplexed session slot pool, bounded command output truncation,
+//! and pure-Lin SHA-256 verified atomic file transfer helpers.
+
+import std.crypto
+import std.encoding
+import std.fs
+import std.rand
+import std.sync
+
+/// Configuration for `MuxPool`.
+pub struct MuxPoolConfig {
+	pub maxIdlePerHost: I64 = 4
+	pub maxActiveTotal: I64 = 32
+	pub defaultTimeoutMs: I64 = 30000
+	pub maxOutputBytes: I64 = 1048576
+}
+
+/// Execution constraints for a multiplexed remote command.
+pub struct MuxExecOptions {
+	pub command: String
+	pub timeoutMs: I64 = 0
+	pub maxStdoutBytes: I64 = 0
+	pub maxStderrBytes: I64 = 0
+}
+
+/// Result of a multiplexed command execution with truncation and session-reuse metadata.
+pub struct MuxExecResult {
+	pub exitCode: U32
+	pub stdout: List[U8]
+	pub stderr: List[U8]
+	pub truncated: Bool
+	pub reusedSession: Bool
+}
+
+def MuxExecResult {
+	/// Returns `stdout` decoded as a UTF-8 `String`.
+	pub fun StdoutString(self) -> String {
+		String.FromBytes(self.stdout.AsSlice())
+	}
+
+	/// Returns `stderr` decoded as a UTF-8 `String`.
+	pub fun StderrString(self) -> String {
+		String.FromBytes(self.stderr.AsSlice())
+	}
+}
+
+/// Auditable receipt for a verified SFTP / atomic file transfer.
+pub struct SftpTransferReceipt {
+	pub localPath: String
+	pub remotePath: String
+	pub bytes: I64
+	pub sha256Hex: String
+	pub verified: Bool
+}
+
+/// Result of bounding a byte slice to a configured output ceiling.
+pub struct CappedBytes {
+	pub data: List[U8]
+	pub truncated: Bool
+}
+
+struct HostSlotCounts {
+	active: I64
+	idle: I64
+}
+
+struct MuxPoolState {
+	config: MuxPoolConfig
+	hosts: Map[String, HostSlotCounts]
+	totalActive: I64
+	totalIdle: I64
+	closed: Bool
+}
+
+/// Thread-safe multiplexed SSH session slot tracker.
+pub struct MuxPool {
+	lock: sync.RwLock[MuxPoolState]
+}
+
+fun ClampMin(v: I64, floor: I64) -> I64 {
+	if v < floor {
+		return floor
+	}
+	v
+}
+
+def MuxPool {
+	/// Creates a new `MuxPool` with sanitized capacity limits.
+	pub fun New(config: MuxPoolConfig) -> MuxPool {
+		let sanitized = MuxPoolConfig{
+			maxIdlePerHost: ClampMin(config.maxIdlePerHost, 0)
+			maxActiveTotal: ClampMin(config.maxActiveTotal, 1)
+			defaultTimeoutMs: ClampMin(config.defaultTimeoutMs, 0)
+			maxOutputBytes: ClampMin(config.maxOutputBytes, 0)
+		}
+		MuxPool{
+			lock: sync.RwLock[MuxPoolState].New(MuxPoolState{
+				config: sanitized
+				hosts: Map[String, HostSlotCounts].New()
+				totalActive: 0
+				totalIdle: 0
+				closed: false
+			})
+		}
+	}
+
+	/// Returns the effective pool configuration.
+	pub fun Config(self) -> MuxPoolConfig {
+		self.lock.WithRead(s => s.config)
+	}
+
+	/// Acquires an active session slot for `hostKey`.
+	///
+	/// Returns `.Ok(true)` if an idle slot for `hostKey` was reused, or `.Ok(false)` if a
+	/// new session must be opened. Returns `.Err(.LimitExceeded)` when `maxActiveTotal` is reached.
+	pub fun AcquireSlot(self, hostKey: String) -> Bool ! SshError {
+		if hostKey.Len() == 0 {
+			return .Err(SshError.New(.InvalidInput, "mux_pool: hostKey must not be empty"))
+		}
+		var guard = self.lock.Write()
+		defer {
+			guard.Unlock()
+		}
+		let s = guard.Get()
+		if s.closed {
+			return .Err(SshError.New(.Closed, "mux_pool: pool is closed"))
+		}
+		if s.totalActive >= s.config.maxActiveTotal {
+			return .Err(SshError.New(.LimitExceeded, "mux_pool: maxActiveTotal limit reached"))
+		}
+		var counts = s.hosts.GetOr(hostKey, HostSlotCounts{ active: 0; idle: 0 })
+		var reused = false
+		if counts.idle > 0 {
+			counts.idle -= 1
+			s.totalIdle -= 1
+			reused = true
+		}
+		counts.active += 1
+		s.totalActive += 1
+		s.hosts.Set(hostKey, counts)
+		.Ok(reused)
+	}
+
+	/// Releases an active session slot for `hostKey`.
+	///
+	/// When `reusable` is `true`, the pool is open, and the host's idle count is below
+	/// `maxIdlePerHost`, the slot is retained as idle for future reuse.
+	pub fun ReleaseSlot(self, hostKey: String, reusable: Bool) -> Unit ! SshError {
+		if hostKey.Len() == 0 {
+			return .Err(SshError.New(.InvalidInput, "mux_pool: hostKey must not be empty"))
+		}
+		var guard = self.lock.Write()
+		defer {
+			guard.Unlock()
+		}
+		let s = guard.Get()
+		let cur = match s.hosts.Get(hostKey) {
+			.Some(c) => c
+			.None => return .Err(SshError.New(.InvalidInput, "mux_pool: no active slot for host"))
+		}
+		if cur.active <= 0 {
+			return .Err(SshError.New(.InvalidInput, "mux_pool: active slot count underflow"))
+		}
+		var next = HostSlotCounts{ active: cur.active - 1; idle: cur.idle }
+		s.totalActive -= 1
+		if !s.closed && reusable && next.idle < s.config.maxIdlePerHost {
+			next.idle += 1
+			s.totalIdle += 1
+		}
+		if next.active == 0 && next.idle == 0 {
+			_ = s.hosts.Delete(hostKey)
+		} else {
+			s.hosts.Set(hostKey, next)
+		}
+		.Ok(.())
+	}
+
+	/// Evicts all idle session slots for `hostKey` and returns the number of evicted idle slots.
+	pub fun EvictHost(self, hostKey: String) -> I64 {
+		if hostKey.Len() == 0 {
+			return 0
+		}
+		self.lock.WithWrite { s =>
+			let cur = match s.hosts.Get(hostKey) {
+				.Some(c) => c
+				.None => return 0
+			}
+			let evicted = cur.idle
+			if evicted > 0 {
+				s.totalIdle -= evicted
+			}
+			if cur.active == 0 {
+				_ = s.hosts.Delete(hostKey)
+			} else {
+				s.hosts.Set(hostKey, HostSlotCounts{ active: cur.active; idle: 0 })
+			}
+			evicted
+		}
+	}
+
+	/// Returns the total number of currently active slots across all hosts.
+	pub fun ActiveCount(self) -> I64 {
+		self.lock.WithRead(s => s.totalActive)
+	}
+
+	/// Returns the total number of currently idle slots across all hosts.
+	pub fun IdleCount(self) -> I64 {
+		self.lock.WithRead(s => s.totalIdle)
+	}
+
+	/// Returns the active slot count for a specific `hostKey`.
+	pub fun HostActiveCount(self, hostKey: String) -> I64 {
+		self.lock.WithRead { s =>
+			match s.hosts.Get(hostKey) {
+				.Some(c) => c.active
+				.None => 0
+			}
+		}
+	}
+
+	/// Returns the idle slot count for a specific `hostKey`.
+	pub fun HostIdleCount(self, hostKey: String) -> I64 {
+		self.lock.WithRead { s =>
+			match s.hosts.Get(hostKey) {
+				.Some(c) => c.idle
+				.None => 0
+			}
+		}
+	}
+
+	/// Marks the pool closed, evicts all idle slots, and returns the count of evicted idle slots.
+	pub fun CloseAll(self) -> I64 {
+		self.lock.WithWrite { s =>
+			s.closed = true
+			let evicted = s.totalIdle
+			s.totalIdle = 0
+			let keys = s.hosts.Keys()
+			var i: I64 = 0
+			for i < keys.Len() {
+				let k = keys[i]
+				i += 1
+				match s.hosts.Get(k) {
+					.Some(c) => {
+						if c.active == 0 {
+							_ = s.hosts.Delete(k)
+						} else {
+							s.hosts.Set(k, HostSlotCounts{ active: c.active; idle: 0 })
+						}
+					}
+					.None => {}
+				}
+			}
+			evicted
+		}
+	}
+
+	/// Returns `true` if `CloseAll` has been called.
+	pub fun IsClosed(self) -> Bool {
+		self.lock.WithRead(s => s.closed)
+	}
+
+	/// Resolves the effective timeout in milliseconds for `opts`, falling back to `defaultTimeoutMs`.
+	pub fun EffectiveTimeoutMs(self, opts: MuxExecOptions) -> I64 {
+		if opts.timeoutMs > 0 {
+			return opts.timeoutMs
+		}
+		self.Config().defaultTimeoutMs
+	}
+}
+
+/// Bounds `data` to at most `maxBytes` bytes, returning the copied prefix and whether truncation occurred.
+pub fun CapOutputBytes(data: Slice[U8], maxBytes: I64) -> CappedBytes {
+	let limit = if maxBytes < 0 { 0 } else { maxBytes }
+	if data.Len() <= limit {
+		let out = List[U8].WithCapacity(data.Len())
+		if data.Len() > 0 {
+			out.AppendSlice(data)
+		}
+		return CappedBytes{ data: out; truncated: false }
+	}
+	let out = List[U8].WithCapacity(limit)
+	if limit > 0 {
+		out.AppendSlice(data[0..limit])
+	}
+	CappedBytes{ data: out; truncated: true }
+}
+
+/// Applies `MuxExecOptions` stdout/stderr byte ceilings (falling back to `defaultMaxBytes`)
+/// to an `ExecOutput` and returns a `MuxExecResult`.
+pub fun CapExecOutput(
+	raw: ExecOutput,
+	opts: MuxExecOptions,
+	defaultMaxBytes: I64,
+	reusedSession: Bool,
+) -> MuxExecResult {
+	let stdoutCap = if opts.maxStdoutBytes > 0 {
+		opts.maxStdoutBytes
+	} else {
+		defaultMaxBytes
+	}
+	let stderrCap = if opts.maxStderrBytes > 0 {
+		opts.maxStderrBytes
+	} else {
+		defaultMaxBytes
+	}
+	let cappedOut = if stdoutCap > 0 {
+		CapOutputBytes(raw.stdout.AsSlice(), stdoutCap)
+	} else {
+		let copyOut = List[U8].WithCapacity(raw.stdout.Len())
+		if raw.stdout.Len() > 0 {
+			copyOut.AppendSlice(raw.stdout.AsSlice())
+		}
+		CappedBytes{ data: copyOut; truncated: false }
+	}
+	let cappedErr = if stderrCap > 0 {
+		CapOutputBytes(raw.stderr.AsSlice(), stderrCap)
+	} else {
+		let copyErr = List[U8].WithCapacity(raw.stderr.Len())
+		if raw.stderr.Len() > 0 {
+			copyErr.AppendSlice(raw.stderr.AsSlice())
+		}
+		CappedBytes{ data: copyErr; truncated: false }
+	}
+	MuxExecResult{
+		exitCode: raw.exitCode
+		stdout: cappedOut.data
+		stderr: cappedErr.data
+		truncated: cappedOut.truncated || cappedErr.truncated
+		reusedSession: reusedSession
+	}
+}
+
+/// Computes the lowercase hex SHA-256 digest of `bytes`.
+pub fun Sha256Hex(bytes: Slice[U8]) -> String {
+	let digest = crypto.Sha256(bytes)
+	encoding.HexEncode(digest.AsSlice())
+}
+
+/// Verifies that `bytes` matches `expectedHex` (64 hex chars, case-insensitive) in constant time.
+///
+/// Fails closed with `SshErrorKind.InvalidInput` for malformed hex and
+/// `SshErrorKind.CryptoError` on digest mismatch. Returns the canonical lowercase hex digest.
+pub fun VerifyTransferSha256(bytes: Slice[U8], expectedHex: String) -> String ! SshError {
+	let trimmed = expectedHex.Trim()
+	if trimmed.Len() != 64 {
+		return .Err(SshError.New(.InvalidInput, "mux_pool: expectedSha256Hex must be 64 hex characters"))
+	}
+	let expectedBytes = match encoding.HexDecode(trimmed) {
+		.Ok(b) => b
+		.Err(_) => return .Err(SshError.New(.InvalidInput, "mux_pool: expectedSha256Hex contains invalid hex"))
+	}
+	if expectedBytes.Len() != 32 {
+		return .Err(SshError.New(.InvalidInput, "mux_pool: expectedSha256Hex decoded length mismatch"))
+	}
+	let actualDigest = crypto.Sha256(bytes)
+	if !crypto.ConstantTimeEq(actualDigest.AsSlice(), expectedBytes.AsSlice()) {
+		return .Err(SshError.New(.CryptoError, "mux_pool: SHA-256 transfer verification failed (digest mismatch)"))
+	}
+	.Ok(encoding.HexEncode(actualDigest.AsSlice()))
+}
+
+/// Writes `bytes` atomically to `targetPath` only if its SHA-256 matches `expectedSha256Hex`.
+///
+/// Strategy (fail-closed):
+/// 1. Verify `bytes` against `expectedSha256Hex` before touching the filesystem.
+/// 2. Write to a unique sibling temporary file.
+/// 3. Read back the temporary file and re-verify its SHA-256 digest.
+/// 4. Atomically rename the temporary file over `targetPath` (removing the temp file on any error).
+pub fun AtomicWriteVerifiedFile(
+	targetPath: String,
+	bytes: Slice[U8],
+	expectedSha256Hex: String,
+) -> SftpTransferReceipt ! SshError {
+	if targetPath.Len() == 0 {
+		return .Err(SshError.New(.InvalidInput, "mux_pool: targetPath must not be empty"))
+	}
+	if HasNulByte(targetPath) {
+		return .Err(SshError.New(.InvalidInput, "mux_pool: targetPath contains NUL byte"))
+	}
+	let verifiedHex = try VerifyTransferSha256(bytes, expectedSha256Hex)
+
+	let nonce = match rand.Bytes(8) {
+		.Ok(b) => encoding.HexEncode(b.AsSlice())
+		.Err(_) => verifiedHex.Slice(0, 16)
+	}
+	let tempPath = targetPath + ".ssh-tmp-" + nonce
+
+	match fs.WriteBytes(tempPath, bytes) {
+		.Ok(_) => {}
+		.Err(e) => {
+			_ = fs.Remove(tempPath)
+			return .Err(SshError.New(.Io, "mux_pool: failed writing temp file: " + e.ToString()))
+		}
+	}
+
+	let readBack = match fs.ReadBytes(tempPath) {
+		.Ok(rb) => rb
+		.Err(e) => {
+			_ = fs.Remove(tempPath)
+			return .Err(SshError.New(.Io, "mux_pool: failed reading back temp file: " + e.ToString()))
+		}
+	}
+
+	match VerifyTransferSha256(readBack.AsSlice(), verifiedHex) {
+		.Ok(_) => {}
+		.Err(e) => {
+			_ = fs.Remove(tempPath)
+			return .Err(e)
+		}
+	}
+
+	match fs.Rename(tempPath, targetPath) {
+		.Ok(_) => {}
+		.Err(e) => {
+			_ = fs.Remove(tempPath)
+			return .Err(SshError.New(.Io, "mux_pool: atomic rename failed: " + e.ToString()))
+		}
+	}
+
+	.Ok(SftpTransferReceipt{
+		localPath: targetPath
+		remotePath: ""
+		bytes: bytes.Len()
+		sha256Hex: verifiedHex
+		verified: true
+	})
+}
+
+/// Converts an `SftpTransferReceipt` into a `MuxExecResult` with JSON receipt output on `stdout`.
+pub fun ExecResultFromSftp(receipt: SftpTransferReceipt, reusedSession: Bool) -> MuxExecResult {
+	let json = FormatReceiptJson(receipt)
+	let bs = json.Bytes()
+	let out = List[U8].WithCapacity(bs.Len())
+	if bs.Len() > 0 {
+		out.AppendSlice(bs)
+	}
+	MuxExecResult{
+		exitCode: if receipt.verified { 0u32 } else { 1u32 }
+		stdout: out
+		stderr: []
+		truncated: false
+		reusedSession: reusedSession
+	}
+}
+
+/// Formats an `SftpTransferReceipt` as a compact RFC 8259 JSON object string.
+pub fun FormatReceiptJson(receipt: SftpTransferReceipt) -> String {
+	#"{"localPath":""# + JsonEscape(receipt.localPath) + #"","remotePath":""# +
+		JsonEscape(receipt.remotePath) + #"","bytes":"# + receipt.bytes.ToString() +
+		#","sha256Hex":""# + JsonEscape(receipt.sha256Hex) + #"","verified":"# +
+		(if receipt.verified { "true" } else { "false" }) + "}"
+}
+
+fun JsonEscape(s: String) -> String {
+	let bs = s.Bytes()
+	let n = bs.Len()
+	let out = List[U8].WithCapacity(n)
+	var i: I64 = 0
+	for i < n {
+		let b = bs[i]
+		i += 1
+		if b == b'"' {
+			out.Push(b'\\')
+			out.Push(b'"')
+		} else if b == b'\\' {
+			out.Push(b'\\')
+			out.Push(b'\\')
+		} else if b == b'\n' {
+			out.Push(b'\\')
+			out.Push(b'n')
+		} else if b == b'\r' {
+			out.Push(b'\\')
+			out.Push(b'r')
+		} else if b == b'\t' {
+			out.Push(b'\\')
+			out.Push(b't')
+		} else if b < 0x20u8 {
+			out.Push(b'\\')
+			out.Push(b'u')
+			out.Push(b'0')
+			out.Push(b'0')
+			out.Push(HexNibble((b >> 4u8) & 0x0Fu8))
+			out.Push(HexNibble(b & 0x0Fu8))
+		} else {
+			out.Push(b)
+		}
+	}
+	String.FromBytes(out.AsSlice())
+}
+
+fun HexNibble(v: U8) -> U8 {
+	if v < 10u8 {
+		return b'0' + v
+	}
+	b'a' + (v - 10u8)
+}

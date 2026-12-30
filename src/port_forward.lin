@@ -1,0 +1,320 @@
+//! RFC 4254 §7.2 `direct-tcpip` channel-open wire codec and fail-closed SSRF guard
+//! for SSH TCP/IP port forwarding.
+//!
+//! Pure Sans-IO; zero external dependencies.
+
+/// Default initial window size (2 MiB) for `EncodeDirectTcpipOpen`.
+pub const DEFAULT_FORWARD_INITIAL_WINDOW: U32 = 2097152u32
+
+/// Default maximum packet size (32 KiB) for `EncodeDirectTcpipOpen`.
+pub const DEFAULT_FORWARD_MAX_PACKET: U32 = 32768u32
+
+/// RFC 4254 §7.2 `direct-tcpip` forwarding endpoint specification.
+pub struct DirectTcpipSpec {
+	pub destHost: String
+	pub destPort: U16
+	pub origHost: String
+	pub origPort: U16
+}
+
+/// Decoded RFC 4254 §7.2 `SSH_MSG_CHANNEL_OPEN` (`direct-tcpip`) message including channel header.
+pub struct DirectTcpipOpenMsg {
+	pub senderChannel: U32
+	pub initialWindow: U32
+	pub maxPacket: U32
+	pub spec: DirectTcpipSpec
+}
+
+/// Encodes an RFC 4254 §7.2 `SSH_MSG_CHANNEL_OPEN` packet for `"direct-tcpip"` using
+/// default channel parameters (`senderChannel = 0`, `initialWindow = 2 MiB`, `maxPacket = 32 KiB`).
+pub fun EncodeDirectTcpipOpen(spec: DirectTcpipSpec) -> List[U8] {
+	EncodeDirectTcpipOpenWithChannel(0u32, DEFAULT_FORWARD_INITIAL_WINDOW, DEFAULT_FORWARD_MAX_PACKET, spec)
+}
+
+/// Encodes an RFC 4254 §7.2 `SSH_MSG_CHANNEL_OPEN` packet for `"direct-tcpip"` with
+/// explicit channel parameters.
+pub fun EncodeDirectTcpipOpenWithChannel(
+	senderChannel: U32,
+	initialWindow: U32,
+	maxPacket: U32,
+	spec: DirectTcpipSpec,
+) -> List[U8] {
+	let cap = 45 + spec.destHost.Len() + spec.origHost.Len()
+	let out = List[U8].WithCapacity(cap)
+	out.Push(SSH_MSG_CHANNEL_OPEN)
+	AppendSshString(out, "direct-tcpip")
+	AppendU32BE(out, senderChannel)
+	AppendU32BE(out, initialWindow)
+	AppendU32BE(out, maxPacket)
+	AppendSshString(out, spec.destHost)
+	AppendU32BE(out, spec.destPort as U32)
+	AppendSshString(out, spec.origHost)
+	AppendU32BE(out, spec.origPort as U32)
+	out
+}
+
+/// Decodes an RFC 4254 §7.2 `SSH_MSG_CHANNEL_OPEN` (`"direct-tcpip"`) packet into `DirectTcpipSpec`.
+pub fun DecodeDirectTcpipOpen(bytes: Slice[U8]) -> DirectTcpipSpec ! SshError {
+	let msg = try DecodeDirectTcpipOpenFull(bytes)
+	.Ok(msg.spec)
+}
+
+/// Decodes an RFC 4254 §7.2 `SSH_MSG_CHANNEL_OPEN` (`"direct-tcpip"`) packet including channel header fields.
+pub fun DecodeDirectTcpipOpenFull(bytes: Slice[U8]) -> DirectTcpipOpenMsg ! SshError {
+	var r = WireReader.New(bytes)
+	let msgType = try r.ReadU8()
+	if msgType != SSH_MSG_CHANNEL_OPEN {
+		return .Err(SshError.New(.Protocol, "port_forward: expected SSH_MSG_CHANNEL_OPEN"))
+	}
+	let channelType = try r.ReadString(64)
+	if channelType != "direct-tcpip" {
+		return .Err(SshError.New(.Protocol, "port_forward: expected direct-tcpip channel type"))
+	}
+	let senderChannel = try r.ReadU32()
+	let initialWindow = try r.ReadU32()
+	let maxPacket = try r.ReadU32()
+	let destHost = try r.ReadString(255)
+	let destPortRaw = try r.ReadU32()
+	if destPortRaw > 65535u32 {
+		return .Err(SshError.New(.Protocol, "port_forward: destPort out of U16 range"))
+	}
+	let origHost = try r.ReadString(255)
+	let origPortRaw = try r.ReadU32()
+	if origPortRaw > 65535u32 {
+		return .Err(SshError.New(.Protocol, "port_forward: origPort out of U16 range"))
+	}
+	try r.ExpectEof()
+	.Ok(DirectTcpipOpenMsg{
+		senderChannel: senderChannel
+		initialWindow: initialWindow
+		maxPacket: maxPacket
+		spec: DirectTcpipSpec{
+			destHost: destHost
+			destPort: destPortRaw as U16
+			origHost: origHost
+			origPort: origPortRaw as U16
+		}
+	})
+}
+
+/// Fail-closed SSRF guard validating a port-forwarding target `(host, port)`.
+///
+/// Always blocks:
+/// - Port `0`, empty or oversized (>255B) hostnames, whitespace, control characters, slashes, NULs.
+/// - Cloud instance metadata endpoints (`169.254.0.0/16` including `169.254.169.254`,
+///   `100.100.100.200`, `fd00:ec2::254`, `fe80::/10`, `::ffff:169.254.*`, `::ffff:a9fe:*`,
+///   `metadata.google.internal`, `metadata.goog`, `metadata`, `instance-data`).
+/// - Unspecified addresses (`0.0.0.0`, `::`) and obfuscated integer/hex/octal IPv4 literals.
+///
+/// When `allowLoopbackOnly` is `true`, only canonical loopback targets (`localhost`,
+/// `127.0.0.0/8`, `::1`, `[::1]`) are permitted.
+pub fun ValidateForwardTarget(host: String, port: U16, allowLoopbackOnly: Bool) -> Unit ! SshError {
+	if port == 0u16 {
+		return .Err(SshError.New(.InvalidInput, "port_forward: port 0 is disallowed"))
+	}
+	if host.Len() == 0 || host.Len() > 255 {
+		return .Err(SshError.New(.InvalidInput, "port_forward: host length must be 1..=255"))
+	}
+	let rawBytes = host.Bytes()
+	var i: I64 = 0
+	for i < rawBytes.Len() {
+		let b = rawBytes[i]
+		if b <= 0x20u8 || b == 0x7Fu8 || b == b'/' || b == b'\\' || b == b'@' {
+			return .Err(SshError.New(.InvalidInput, "port_forward: host contains disallowed or control character"))
+		}
+		i += 1
+	}
+
+	// Unwrap optional IPv6 brackets `[...]`, rejecting unbalanced brackets.
+	var unbracketed = host
+	if host.StartsWith("[") || host.EndsWith("]") {
+		if !(host.StartsWith("[") && host.EndsWith("]") && host.Len() > 2) {
+			return .Err(SshError.New(.InvalidInput, "port_forward: malformed bracketed host"))
+		}
+		unbracketed = host.Slice(1, host.Len() - 1)
+	}
+
+	let lower = AsciiToLower(unbracketed)
+	let normalized = if lower.EndsWith(".") && lower.Len() > 1 {
+		lower.Slice(0, lower.Len() - 1)
+	} else {
+		lower
+	}
+
+	// Reject obfuscated single-number decimal/hex IP literals (e.g. 2852039166 or 0xa9fea9fe).
+	if IsObfuscatedNumericHost(normalized) {
+		return .Err(SshError.New(.InvalidInput, "port_forward: obfuscated numeric IP literal rejected"))
+	}
+
+	// Block well-known cloud metadata hostnames unconditionally.
+	if normalized == "metadata.google.internal" || normalized == "metadata.goog" ||
+			normalized == "metadata" || normalized == "instance-data" ||
+			normalized.EndsWith(".metadata.google.internal") {
+		return .Err(SshError.New(.InvalidInput, "port_forward: metadata hostname blocked"))
+	}
+
+	// Check canonical IPv4 dotted-quad.
+	if LooksLikeDottedNumeric(normalized) {
+		let octets = match ParseCanonicalIpv4(normalized) {
+			.Some(v) => v
+			.None => return .Err(SshError.New(.InvalidInput, "port_forward: invalid or non-canonical IPv4 address"))
+		}
+		let a = octets[0]
+		let b = octets[1]
+		let c = octets[2]
+		let d = octets[3]
+		if a == 0u8 {
+			return .Err(SshError.New(.InvalidInput, "port_forward: unspecified/this-network IPv4 blocked"))
+		}
+		if a == 169u8 && b == 254u8 {
+			return .Err(SshError.New(.InvalidInput, "port_forward: link-local/metadata IPv4 (169.254.0.0/16) blocked"))
+		}
+		if a == 100u8 && b == 100u8 && c == 100u8 && d == 200u8 {
+			return .Err(SshError.New(.InvalidInput, "port_forward: cloud metadata IPv4 (100.100.100.200) blocked"))
+		}
+		if allowLoopbackOnly && a != 127u8 {
+			return .Err(SshError.New(.InvalidInput, "port_forward: non-loopback IPv4 rejected in loopback-only mode"))
+		}
+		return .Ok(.())
+	}
+
+	// Check IPv6 literal (contains ':').
+	if ContainsByte(normalized, b':') {
+		if normalized == "::" || normalized == "0:0:0:0:0:0:0:0" {
+			return .Err(SshError.New(.InvalidInput, "port_forward: unspecified IPv6 address blocked"))
+		}
+		if normalized.StartsWith("fe8") || normalized.StartsWith("fe9") ||
+				normalized.StartsWith("fea") || normalized.StartsWith("feb") {
+			return .Err(SshError.New(.InvalidInput, "port_forward: link-local IPv6 (fe80::/10) blocked"))
+		}
+		if normalized == "fd00:ec2::254" || normalized.StartsWith("fd00:ec2::") {
+			return .Err(SshError.New(.InvalidInput, "port_forward: cloud metadata IPv6 blocked"))
+		}
+		if IsIpv4MappedBlocked(normalized) {
+			return .Err(SshError.New(.InvalidInput, "port_forward: IPv4-mapped metadata/unspecified IPv6 blocked"))
+		}
+		let isLoopbackV6 = normalized == "::1" || normalized == "0:0:0:0:0:0:0:1"
+		if allowLoopbackOnly && !isLoopbackV6 {
+			return .Err(SshError.New(.InvalidInput, "port_forward: non-loopback IPv6 rejected in loopback-only mode"))
+		}
+		return .Ok(.())
+	}
+
+	// Hostname path.
+	if allowLoopbackOnly {
+		if normalized != "localhost" {
+			return .Err(SshError.New(.InvalidInput, "port_forward: non-loopback hostname rejected in loopback-only mode"))
+		}
+	}
+	.Ok(.())
+}
+
+fun ContainsByte(s: String, target: U8) -> Bool {
+	let bs = s.Bytes()
+	var i: I64 = 0
+	for i < bs.Len() {
+		if bs[i] == target {
+			return true
+		}
+		i += 1
+	}
+	false
+}
+
+fun IsObfuscatedNumericHost(s: String) -> Bool {
+	let bs = s.Bytes()
+	if bs.Len() == 0 {
+		return false
+	}
+	if s.StartsWith("0x") {
+		return true
+	}
+	var allDigits = true
+	var i: I64 = 0
+	for i < bs.Len() {
+		if bs[i] < b'0' || bs[i] > b'9' {
+			allDigits = false
+			break
+		}
+		i += 1
+	}
+	allDigits
+}
+
+fun LooksLikeDottedNumeric(s: String) -> Bool {
+	if !ContainsByte(s, b'.') {
+		return false
+	}
+	let bs = s.Bytes()
+	var i: I64 = 0
+	for i < bs.Len() {
+		let b = bs[i]
+		let isHex = (b >= b'0' && b <= b'9') || (b >= b'a' && b <= b'f') || b == b'x' || b == b'.'
+		if !isHex {
+			return false
+		}
+		i += 1
+	}
+	// Must start with a digit to distinguish numeric IP forms from hex-only hostnames like "cafe.dead".
+	bs[0] >= b'0' && bs[0] <= b'9'
+}
+
+fun ParseCanonicalIpv4(s: String) -> ?Array[U8, 4] {
+	let bs = s.Bytes()
+	let n = bs.Len()
+	var octets: Array[U8, 4] = [0u8, 0u8, 0u8, 0u8]
+	var part: I64 = 0
+	var start: I64 = 0
+	var i: I64 = 0
+	for i <= n {
+		if i == n || bs[i] == b'.' {
+			if part >= 4 {
+				return .None
+			}
+			let len = i - start
+			if len == 0 || len > 3 {
+				return .None
+			}
+			// Reject leading zeros (octal ambiguity such as 0177.0.0.1 or 0251.0376.0251.0376).
+			if len > 1 && bs[start] == b'0' {
+				return .None
+			}
+			var val: I64 = 0
+			var j = start
+			for j < i {
+				let b = bs[j]
+				if b < b'0' || b > b'9' {
+					return .None
+				}
+				val = val * 10 + (b - b'0') as I64
+				j += 1
+			}
+			if val > 255 {
+				return .None
+			}
+			octets[part] = val as U8
+			part += 1
+			start = i + 1
+		}
+		i += 1
+	}
+	if part != 4 {
+		return .None
+	}
+	.Some(octets)
+}
+
+fun IsIpv4MappedBlocked(lowerV6: String) -> Bool {
+	if !lowerV6.StartsWith("::ffff:") {
+		return false
+	}
+	let tail = lowerV6.Slice(7, lowerV6.Len())
+	if tail.StartsWith("169.254.") || tail.StartsWith("0.") || tail == "100.100.100.200" {
+		return true
+	}
+	// Hex form of 169.254.x.x is a9fe:xxxx; 0.0.0.0 is 0:0 or 0000:0000; 100.100.100.200 is 6464:64c8.
+	if tail.StartsWith("a9fe:") || tail == "0:0" || tail == "0000:0000" || tail == "6464:64c8" {
+		return true
+	}
+	false
+}

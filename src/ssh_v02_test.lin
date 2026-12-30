@@ -1,0 +1,404 @@
+//! Unit, concurrency, and adversarial security tests for `ssh` 0.2.0 features:
+//! OpenSSH config parser, multiplexed session pool + SHA-256 atomic writes,
+//! and RFC 4254 §7.2 `direct-tcpip` port-forward codec + SSRF guard.
+
+@file:When(BuildTarget.IS_TEST)
+
+import std.fs
+import std.sync
+import std.testing
+
+@Test
+fun TestSshConfigWildcardsNegationAndFirstMatchWins(t: ^testing.Test) {
+	let cfgText = "# Global default before Host\n" + "StrictHostKeyChecking = yes\n" + "\n" +
+		"Host prod-web-?\n" + "  HostName 10.20.30.40\n" + "  User deploy\n" +
+		"  Port = 2222 # custom ssh port\n" + #"  IdentityFile "~/.ssh/id_prod_ed25519"\#n"# +
+		"  ProxyJump bastion.internal\n" + "  ConnectTimeout 15\n" + "\n" +
+		"Host *.prod.internal !bastion.prod.internal\n" + "  User appops\n" + "  Port 2200\n" +
+		"  IdentityAgent ~/.ssh/agent.sock\n" + "  IdentityFile ~/.ssh/id_fleet\n" +
+		"  UserKnownHostsFile ~/.ssh/known_hosts_prod\n" + "  ConnectTimeout=9\n" + "\n" +
+		"Host bastion.prod.internal\n" + "  HostName 203.0.113.10\n" + "  User bastion\n" +
+		"  Port 22\n" + "\n" + "Host *\n" + "  User fallback\n" + "  Port 2299\n" +
+		"  ProxyJump should-not-override\n" + "  StrictHostKeyChecking no\n" +
+		"  IdentityFile ~/.ssh/id_default\n" + "  ConnectTimeout 30\n"
+
+	let cfg = ParseSshConfig(cfgText)
+	let fakeHome = "/home/tester"
+
+	// 1. Single-char wildcard '?' + first-match-wins over `Host *` + global directive precedence.
+	let web = cfg.ResolveHostWithHome("prod-web-1", fakeHome)
+	t.Equal(web.alias, "prod-web-1")
+	t.Equal(web.hostName, "10.20.30.40")
+	t.Equal(web.user, "deploy")
+	t.Equal(web.port, 2222u16)
+	t.Equal(web.proxyJump, "bastion.internal")
+	t.Equal(web.strictHostKeyChecking, "yes")
+	t.Equal(web.connectTimeoutSec, 15)
+	t.Equal(web.identityFiles.Len(), 2)
+	t.Equal(web.identityFiles[0], "/home/tester/.ssh/id_prod_ed25519")
+	t.Equal(web.identityFiles[1], "/home/tester/.ssh/id_default")
+
+	// 2. Wildcard '*' with negation '!bastion.prod.internal': matches app.prod.internal.
+	let app = cfg.ResolveHostWithHome("app.prod.internal", fakeHome)
+	t.Equal(app.hostName, "app.prod.internal")
+	t.Equal(app.user, "appops")
+	t.Equal(app.port, 2200u16)
+	t.Equal(app.identityAgent, "/home/tester/.ssh/agent.sock")
+	t.Equal(app.userKnownHostsFile, "/home/tester/.ssh/known_hosts_prod")
+	t.Equal(app.connectTimeoutSec, 9)
+	t.Equal(app.identityFiles.Len(), 2)
+	t.Equal(app.identityFiles[0], "/home/tester/.ssh/id_fleet")
+	t.Equal(app.identityFiles[1], "/home/tester/.ssh/id_default")
+
+	// 3. Negated host must skip the `*.prod.internal !bastion.prod.internal` block.
+	let bastion = cfg.ResolveHostWithHome("bastion.prod.internal", fakeHome)
+	t.Equal(bastion.hostName, "203.0.113.10")
+	t.Equal(bastion.user, "bastion")
+	t.Equal(bastion.port, 22u16)
+	t.Equal(bastion.identityAgent, "")
+	t.Equal(bastion.identityFiles.Len(), 1)
+	t.Equal(bastion.identityFiles[0], "/home/tester/.ssh/id_default")
+
+	// 4. Unmatched host falls back to `Host *` and keeps alias as hostName.
+	let other = cfg.ResolveHostWithHome("devbox.local", fakeHome)
+	t.Equal(other.hostName, "devbox.local")
+	t.Equal(other.user, "fallback")
+	t.Equal(other.port, 2299u16)
+	t.Equal(other.proxyJump, "should-not-override")
+	t.Equal(other.connectTimeoutSec, 30)
+
+	// 5. Negation-only pattern list never matches (OpenSSH match_pattern_list semantics).
+	let negOnly: List[String] = ["!blocked.example"]
+	t.Assert(!MatchHostPatterns(negOnly.AsSlice(), "allowed.example"))
+	let negWithStar: List[String] = ["!blocked.example", "*"]
+	t.Assert(MatchHostPatterns(negWithStar.AsSlice(), "allowed.example"))
+	t.Assert(!MatchHostPatterns(negWithStar.AsSlice(), "blocked.example"))
+}
+
+@Test
+fun TestSshConfigLoadFromFileAndErrors(t: ^testing.Test) {
+	let dir = t.TempDir()
+	let path = dir + "/config"
+	let content = "Host jump-box\n\tHostName 198.51.100.7\n\tUser ops\n\tPort 2202\n"
+	match fs.WriteText(path, content) {
+		.Ok(_) => {}
+		.Err(e) => panic ("WriteText failed: " + e.ToString())
+	}
+
+	let loaded = MustOk(LoadSshConfig(path))
+	let entry = loaded.ResolveHost("jump-box")
+	t.Equal(entry.hostName, "198.51.100.7")
+	t.Equal(entry.user, "ops")
+	t.Equal(entry.port, 2202u16)
+
+	match LoadSshConfig(dir + "/does-not-exist") {
+		.Ok(_) => panic "expected Io error for missing ssh config"
+		.Err(e) => ExpectSshErrKind(t, e, .Io, "missing config")
+	}
+	match LoadSshConfig("") {
+		.Ok(_) => panic "expected InvalidInput error for empty path"
+		.Err(e) => ExpectSshErrKind(t, e, .InvalidInput, "empty config path")
+	}
+}
+
+@Test
+fun TestMuxPoolBoundsEvictionAndClose(t: ^testing.Test) {
+	let pool = MuxPool.New(MuxPoolConfig{
+		maxIdlePerHost: 2
+		maxActiveTotal: 3
+		defaultTimeoutMs: 5000
+		maxOutputBytes: 64
+	})
+
+	// Acquire 3 slots across two hosts; 4th must fail with LimitExceeded.
+	t.Assert(!MustOk(pool.AcquireSlot("ops@a:22")))
+	t.Assert(!MustOk(pool.AcquireSlot("ops@a:22")))
+	t.Assert(!MustOk(pool.AcquireSlot("ops@b:22")))
+	t.Equal(pool.ActiveCount(), 3)
+	t.Equal(pool.IdleCount(), 0)
+
+	match pool.AcquireSlot("ops@b:22") {
+		.Ok(_) => panic "expected LimitExceeded"
+		.Err(e) => ExpectSshErrKind(t, e, .LimitExceeded, "maxActiveTotal")
+	}
+
+	// Release 2 reusable slots for host a -> idle count reaches maxIdlePerHost (2).
+	_ = MustOk(pool.ReleaseSlot("ops@a:22", true))
+	_ = MustOk(pool.ReleaseSlot("ops@a:22", true))
+	t.Equal(pool.ActiveCount(), 1)
+	t.Equal(pool.IdleCount(), 2)
+	t.Equal(pool.HostIdleCount("ops@a:22"), 2)
+
+	// Re-acquire from host a reuses idle slot.
+	t.Assert(MustOk(pool.AcquireSlot("ops@a:22")))
+	t.Equal(pool.ActiveCount(), 2)
+	t.Equal(pool.IdleCount(), 1)
+
+	// Acquire two more slots for host a (1 reused, 1 fresh) then release 3 reusable:
+	// maxIdlePerHost = 2 caps retained idle slots at 2.
+	t.Assert(MustOk(pool.AcquireSlot("ops@a:22")))
+	_ = MustOk(pool.ReleaseSlot("ops@b:22", true))
+	t.Assert(!MustOk(pool.AcquireSlot("ops@a:22")))
+	t.Equal(pool.HostActiveCount("ops@a:22"), 3)
+	_ = MustOk(pool.ReleaseSlot("ops@a:22", true))
+	_ = MustOk(pool.ReleaseSlot("ops@a:22", true))
+	_ = MustOk(pool.ReleaseSlot("ops@a:22", true))
+	t.Equal(pool.HostIdleCount("ops@a:22"), 2)
+	t.Equal(pool.HostIdleCount("ops@b:22"), 1)
+	t.Equal(pool.IdleCount(), 3)
+
+	// EvictHost clears only host a's idle slots.
+	t.Equal(pool.EvictHost("ops@a:22"), 2)
+	t.Equal(pool.HostIdleCount("ops@a:22"), 0)
+	t.Equal(pool.IdleCount(), 1)
+
+	// Release without active slot fails closed.
+	match pool.ReleaseSlot("ops@a:22", true) {
+		.Ok(_) => panic "expected InvalidInput on underflow"
+		.Err(e) => ExpectSshErrKind(t, e, .InvalidInput, "release underflow")
+	}
+
+	// CloseAll evicts remaining idle slots and rejects future acquires.
+	t.Equal(pool.CloseAll(), 1)
+	t.Assert(pool.IsClosed())
+	t.Equal(pool.IdleCount(), 0)
+	match pool.AcquireSlot("ops@b:22") {
+		.Ok(_) => panic "expected Closed after CloseAll"
+		.Err(e) => ExpectSshErrKind(t, e, .Closed, "acquire after close")
+	}
+}
+
+@Test
+fun TestMuxPoolConcurrentAccessRaceFree(t: ^testing.Test) {
+	let pool = MuxPool.New(MuxPoolConfig{
+		maxIdlePerHost: 4
+		maxActiveTotal: 8
+		defaultTimeoutMs: 1000
+		maxOutputBytes: 1024
+	})
+	let wg = sync.WaitGroup.New()
+	var w: I64 = 0
+	for w < 6 {
+		let workerId = w
+		wg.Add(1)
+		_ = spawn {
+			let host = if workerId % 2 == 0 {
+				"host-even:22"
+			} else {
+				"host-odd:22"
+			}
+			var iter: I64 = 0
+			for iter < 25 {
+				match pool.AcquireSlot(host) {
+					.Ok(_) => {
+						_ = pool.ReleaseSlot(host, iter % 3 != 0)
+					}
+					.Err(_) => {}
+				}
+				iter += 1
+			}
+			wg.Done()
+		}
+		w += 1
+	}
+	wg.Wait()
+	t.Equal(pool.ActiveCount(), 0)
+	t.Assert(pool.IdleCount() <= 8)
+	_ = pool.CloseAll()
+	t.Equal(pool.IdleCount(), 0)
+}
+
+@Test
+fun TestMuxOutputTruncationAndVerifiedAtomicWrite(t: ^testing.Test) {
+	// Output capping tests.
+	let payload = "0123456789abcdef".Bytes()
+	let fit = CapOutputBytes(payload, 16)
+	t.Assert(!fit.truncated)
+	t.Equal(String.FromBytes(fit.data.AsSlice()), "0123456789abcdef")
+
+	let cut = CapOutputBytes(payload, 6)
+	t.Assert(cut.truncated)
+	t.Equal(String.FromBytes(cut.data.AsSlice()), "012345")
+
+	let zero = CapOutputBytes(payload, 0)
+	t.Assert(zero.truncated)
+	t.Equal(zero.data.Len(), 0)
+
+	let rawOut = List[U8].WithCapacity(16)
+	rawOut.AppendSlice(payload)
+	let rawErr = List[U8].WithCapacity(4)
+	rawErr.AppendSlice("warn".Bytes())
+	let execRes = CapExecOutput(
+		ExecOutput{ stdout: rawOut; stderr: rawErr; exitCode: 0u32 },
+		MuxExecOptions{ command: "cat"; maxStdoutBytes: 5; maxStderrBytes: 10 },
+		100,
+		true,
+	)
+	t.Assert(execRes.truncated)
+	t.Assert(execRes.reusedSession)
+	t.Equal(execRes.StdoutString(), "01234")
+	t.Equal(execRes.StderrString(), "warn")
+
+	// SHA-256 verification and atomic verified file write.
+	let dir = t.TempDir()
+	let target = dir + "/artifact.bin"
+	let goodBytes = "verified-sftp-payload-v020".Bytes()
+	let goodHex = Sha256Hex(goodBytes)
+	t.Equal(goodHex.Len(), 64)
+	t.Equal(MustOk(VerifyTransferSha256(goodBytes, goodHex)), goodHex)
+
+	// Valid atomic write creates file and returns verified receipt.
+	let receipt = MustOk(AtomicWriteVerifiedFile(target, goodBytes, goodHex))
+	t.Assert(receipt.verified)
+	t.Equal(receipt.localPath, target)
+	t.Equal(receipt.bytes, goodBytes.Len())
+	t.Equal(receipt.sha256Hex, goodHex)
+
+	let diskBytes = match fs.ReadBytes(target) {
+		.Ok(b) => b
+		.Err(e) => panic ("ReadBytes failed: " + e.ToString())
+	}
+	t.Equal(String.FromBytes(diskBytes.AsSlice()), "verified-sftp-payload-v020")
+
+	// Tampered write fails closed and MUST NOT overwrite existing verified target.
+	let tamperedBytes = "tampered-sftp-payload-v020".Bytes()
+	match AtomicWriteVerifiedFile(target, tamperedBytes, goodHex) {
+		.Ok(_) => panic "expected CryptoError for tampered payload"
+		.Err(e) => ExpectSshErrKind(t, e, .CryptoError, "tampered atomic write")
+	}
+	let preserved = match fs.ReadBytes(target) {
+		.Ok(b) => b
+		.Err(e) => panic ("ReadBytes failed: " + e.ToString())
+	}
+	t.Equal(String.FromBytes(preserved.AsSlice()), "verified-sftp-payload-v020")
+
+	// Invalid hex rejected with InvalidInput before touching disk.
+	match AtomicWriteVerifiedFile(dir + "/never.bin", goodBytes, "not-a-sha256") {
+		.Ok(_) => panic "expected InvalidInput for bad hex"
+		.Err(e) => ExpectSshErrKind(t, e, .InvalidInput, "bad hex")
+	}
+	t.Assert(!fs.Exists(dir + "/never.bin"))
+
+	// Receipt JSON & ExecResultFromSftp formatting.
+	let fullReceipt = SftpTransferReceipt{
+		localPath: #"out/"quoted".bin"#
+		remotePath: "/var/data/file.bin"
+		bytes: 26
+		sha256Hex: goodHex
+		verified: true
+	}
+	let json = FormatReceiptJson(fullReceipt)
+	t.Assert(json.Contains(#"\"quoted\""#))
+	t.Assert(json.Contains(#""verified":true"#))
+	let sftpExec = ExecResultFromSftp(fullReceipt, true)
+	t.Equal(sftpExec.exitCode, 0u32)
+	t.Assert(sftpExec.reusedSession)
+	t.Equal(sftpExec.StdoutString(), json)
+}
+
+@Test
+fun TestDirectTcpipWireRoundTripAndErrors(t: ^testing.Test) {
+	let spec = DirectTcpipSpec{
+		destHost: "127.0.0.1"
+		destPort: 5432u16
+		origHost: "::1"
+		origPort: 49152u16
+	}
+	let wire = EncodeDirectTcpipOpen(spec)
+	t.Equal(wire[0], SSH_MSG_CHANNEL_OPEN)
+	let decoded = MustOk(DecodeDirectTcpipOpen(wire.AsSlice()))
+	t.Equal(decoded.destHost, "127.0.0.1")
+	t.Equal(decoded.destPort, 5432u16)
+	t.Equal(decoded.origHost, "::1")
+	t.Equal(decoded.origPort, 49152u16)
+
+	// Full channel header roundtrip.
+	let fullWire = EncodeDirectTcpipOpenWithChannel(7u32, 65536u32, 16384u32, DirectTcpipSpec{
+		destHost: "db.internal"
+		destPort: 65535u16
+		origHost: "127.0.0.1"
+		origPort: 1u16
+	})
+	let fullDec = MustOk(DecodeDirectTcpipOpenFull(fullWire.AsSlice()))
+	t.Equal(fullDec.senderChannel, 7u32)
+	t.Equal(fullDec.initialWindow, 65536u32)
+	t.Equal(fullDec.maxPacket, 16384u32)
+	t.Equal(fullDec.spec.destHost, "db.internal")
+	t.Equal(fullDec.spec.destPort, 65535u16)
+	t.Equal(fullDec.spec.origPort, 1u16)
+
+	// Wrong channel type ("session") must fail closed.
+	let sessionWire = EncodeChannelOpenSession(0u32, 65536u32, 16384u32)
+	match DecodeDirectTcpipOpen(sessionWire.AsSlice()) {
+		.Ok(_) => panic "expected Protocol error for session channel"
+		.Err(e) => ExpectSshErrKind(t, e, .Protocol, "wrong channel type")
+	}
+
+	// Out-of-range port (> 65535) must fail closed.
+	let badPort: List[U8] = []
+	badPort.Push(SSH_MSG_CHANNEL_OPEN)
+	AppendSshString(badPort, "direct-tcpip")
+	AppendU32BE(badPort, 0u32)
+	AppendU32BE(badPort, 65536u32)
+	AppendU32BE(badPort, 16384u32)
+	AppendSshString(badPort, "127.0.0.1")
+	AppendU32BE(badPort, 70000u32)
+	AppendSshString(badPort, "127.0.0.1")
+	AppendU32BE(badPort, 1234u32)
+	match DecodeDirectTcpipOpen(badPort.AsSlice()) {
+		.Ok(_) => panic "expected Protocol error for port > 65535"
+		.Err(e) => ExpectSshErrKind(t, e, .Protocol, "port out of range")
+	}
+
+	// Truncated packet must fail closed.
+	match DecodeDirectTcpipOpen(wire.AsSlice()[0..12]) {
+		.Ok(_) => panic "expected Protocol error for truncated packet"
+		.Err(e) => ExpectSshErrKind(t, e, .Protocol, "truncated direct-tcpip")
+	}
+}
+
+@Test
+fun TestValidateForwardTargetSsrfGuard(t: ^testing.Test) {
+	// Loopback targets allowed in both modes.
+	_ = MustOk(ValidateForwardTarget("127.0.0.1", 8080u16, true))
+	_ = MustOk(ValidateForwardTarget("127.0.1.1", 5432u16, true))
+	_ = MustOk(ValidateForwardTarget("localhost", 3000u16, true))
+	_ = MustOk(ValidateForwardTarget("::1", 6379u16, true))
+	_ = MustOk(ValidateForwardTarget("[::1]", 6379u16, true))
+
+	// Non-loopback allowed ONLY when allowLoopbackOnly == false.
+	_ = MustOk(ValidateForwardTarget("10.0.0.1", 5432u16, false))
+	_ = MustOk(ValidateForwardTarget("db.internal", 5432u16, false))
+
+	match ValidateForwardTarget("10.0.0.1", 5432u16, true) {
+		.Ok(_) => panic "expected InvalidInput for 10.0.0.1 in loopback mode"
+		.Err(e) => ExpectSshErrKind(t, e, .InvalidInput, "10.0.0.1 loopback mode")
+	}
+	match ValidateForwardTarget("db.internal", 5432u16, true) {
+		.Ok(_) => panic "expected InvalidInput for hostname in loopback mode"
+		.Err(e) => ExpectSshErrKind(t, e, .InvalidInput, "hostname loopback mode")
+	}
+
+	// Cloud metadata & link-local IPs MUST be blocked even when allowLoopbackOnly == false.
+	let blockedHosts: List[String] = [
+		"169.254.169.254", "169.254.170.2", "100.100.100.200", "0.0.0.0", "::",
+		"::ffff:169.254.169.254", "::ffff:a9fe:a9fe", "fe80::1", "fd00:ec2::254",
+		"metadata.google.internal", "2852039166", "0xa9fea9fe", "0177.0.0.1", "", "bad\nhost",
+		"bad host",
+	]
+	var i: I64 = 0
+	for i < blockedHosts.Len() {
+		let h = blockedHosts[i]
+		i += 1
+		match ValidateForwardTarget(h, 80u16, false) {
+			.Ok(_) => panic ("expected SSRF rejection for host: " + h)
+			.Err(e) => ExpectSshErrKind(t, e, .InvalidInput, "ssrf host " + h)
+		}
+	}
+
+	// Port 0 always rejected.
+	match ValidateForwardTarget("127.0.0.1", 0u16, true) {
+		.Ok(_) => panic "expected InvalidInput for port 0"
+		.Err(e) => ExpectSshErrKind(t, e, .InvalidInput, "port 0")
+	}
+}

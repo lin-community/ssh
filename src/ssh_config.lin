@@ -1,0 +1,484 @@
+//! Pure-Lin OpenSSH `~/.ssh/config` parser with wildcard (`*`, `?`), negation (`!`),
+//! first-match-wins resolution, and `~` expansion.
+
+import std.fs
+import std.os
+
+/// Resolved SSH client configuration for a target host alias.
+pub struct SshHostEntry {
+	pub alias: String
+	pub hostName: String
+	pub user: String
+	pub port: U16 = 22u16
+	pub identityFiles: List[String] = []
+	pub identityAgent: String = ""
+	pub proxyJump: String = ""
+	pub strictHostKeyChecking: String = ""
+	pub userKnownHostsFile: String = ""
+	pub connectTimeoutSec: I64 = 0
+}
+
+struct ConfigDirective {
+	key: String
+	value: String
+}
+
+struct ConfigSection {
+	patterns: List[String]
+	isGlobal: Bool
+	directives: List[ConfigDirective]
+}
+
+/// Parsed representation of an OpenSSH client configuration file (`~/.ssh/config`).
+pub struct SshConfig {
+	sections: List[ConfigSection]
+}
+
+/// Parses OpenSSH client config text into an `SshConfig`.
+///
+/// Supports `Host` blocks with multiple space-separated patterns, `*` and `?` wildcards,
+/// `!pattern` negation, `=` or whitespace key-value separators, comments, quoted values,
+/// and global directives before the first `Host` block.
+pub fun ParseSshConfig(text: String) -> SshConfig {
+	let sections: List[ConfigSection] = []
+	var curPatterns: List[String] = []
+	var curIsGlobal = true
+	var curDirectives: List[ConfigDirective] = []
+	var skippingMatch = false
+
+	let raw = text.Bytes()
+	let n = raw.Len()
+	var lineStart: I64 = 0
+	for lineStart < n {
+		var lineEnd = lineStart
+		for lineEnd < n && raw[lineEnd] != b'\n' {
+			lineEnd += 1
+		}
+		var trimEnd = lineEnd
+		if trimEnd > lineStart && raw[trimEnd - 1] == b'\r' {
+			trimEnd -= 1
+		}
+		let rawLine = text.Slice(lineStart, trimEnd)
+		lineStart = if lineEnd < n { lineEnd + 1 } else { n }
+
+		let line = StripUnquotedComment(rawLine).Trim()
+		if line.Len() == 0 {
+			continue
+		}
+
+		let kv = SplitConfigKeyValue(line)
+		if kv.key.Len() == 0 {
+			continue
+		}
+		let keyLower = AsciiToLower(kv.key)
+
+		if keyLower == "host" {
+			if curDirectives.Len() > 0 || !curIsGlobal {
+				sections.Push(ConfigSection{
+					patterns: curPatterns
+					isGlobal: curIsGlobal
+					directives: curDirectives
+				})
+			}
+			curPatterns = TokenizeConfigArgs(kv.value)
+			curIsGlobal = false
+			curDirectives = []
+			skippingMatch = false
+			continue
+		}
+
+		if keyLower == "match" {
+			if curDirectives.Len() > 0 || !curIsGlobal {
+				sections.Push(ConfigSection{
+					patterns: curPatterns
+					isGlobal: curIsGlobal
+					directives: curDirectives
+				})
+			}
+			curPatterns = []
+			curIsGlobal = false
+			curDirectives = []
+			let lowerVal = AsciiToLower(kv.value.Trim())
+			if lowerVal == "all" {
+				curIsGlobal = true
+				skippingMatch = false
+			} else {
+				skippingMatch = true
+			}
+			continue
+		}
+
+		if skippingMatch {
+			continue
+		}
+
+		let val = UnquoteConfigValue(kv.value.Trim())
+		if val.Len() > 0 {
+			curDirectives.Push(ConfigDirective{ key: keyLower; value: val })
+		}
+	}
+
+	if !skippingMatch && (curDirectives.Len() > 0 || !curIsGlobal) {
+		sections.Push(ConfigSection{
+			patterns: curPatterns
+			isGlobal: curIsGlobal
+			directives: curDirectives
+		})
+	}
+
+	SshConfig{ sections: sections }
+}
+
+/// Loads and parses an OpenSSH client config file from `path`.
+pub fun LoadSshConfig(path: String) -> SshConfig ! SshError {
+	if path.Len() == 0 {
+		return .Err(SshError.New(.InvalidInput, "ssh_config: path must not be empty"))
+	}
+	if HasNulByte(path) {
+		return .Err(SshError.New(.InvalidInput, "ssh_config: path contains NUL byte"))
+	}
+	let text = match fs.ReadText(path) {
+		.Ok(t) => t
+		.Err(e) => return .Err(SshError.New(.Io, "ssh_config: read failed: " + e.ToString()))
+	}
+	.Ok(ParseSshConfig(text))
+}
+
+/// Expands a leading `~` or `~/` path prefix using `homeDir` when `homeDir` is non-empty.
+pub fun ExpandTildePath(path: String, homeDir: String) -> String {
+	if homeDir.Len() == 0 || path.Len() == 0 {
+		return path
+	}
+	if path == "~" {
+		return homeDir
+	}
+	if path.StartsWith("~/") {
+		if homeDir.EndsWith("/") {
+			return homeDir + path.Slice(2, path.Len())
+		}
+		return homeDir + path.Slice(1, path.Len())
+	}
+	path
+}
+
+def SshConfig {
+	/// Parses OpenSSH config text into an `SshConfig`.
+	pub fun Parse(text: String) -> SshConfig {
+		ParseSshConfig(text)
+	}
+
+	/// Loads and parses an OpenSSH config file from `path`.
+	pub fun Load(path: String) -> SshConfig ! SshError {
+		LoadSshConfig(path)
+	}
+
+	/// Returns the number of parsed `Host` / global sections.
+	pub fun SectionCount(self) -> I64 {
+		self.sections.Len()
+	}
+
+	/// Resolves effective OpenSSH options for `alias` using OpenSSH first-match-wins semantics.
+	///
+	/// Single-valued options take their value from the first matching section that sets them.
+	/// `IdentityFile` entries accumulate in order of appearance, expanding leading `~` via `$HOME`.
+	pub fun ResolveHost(self, alias: String) -> SshHostEntry {
+		let homeDir = match os.LookupEnv("HOME") {
+			.Some(h) => h
+			.None => ""
+		}
+		self.ResolveHostWithHome(alias, homeDir)
+	}
+
+	/// Resolves effective OpenSSH options for `alias` using an explicit `homeDir` for `~` expansion.
+	pub fun ResolveHostWithHome(self, alias: String, homeDir: String) -> SshHostEntry {
+		var hostName = ""
+		var user = ""
+		var port = 22u16
+		var hasPort = false
+		let identityFiles: List[String] = []
+		var identityAgent = ""
+		var proxyJump = ""
+		var strictHostKeyChecking = ""
+		var userKnownHostsFile = ""
+		var connectTimeoutSec: I64 = 0
+		var hasTimeout = false
+
+		var si: I64 = 0
+		for si < self.sections.Len() {
+			let sec = self.sections[si]
+			si += 1
+			if !sec.isGlobal && !MatchHostPatterns(sec.patterns.AsSlice(), alias) {
+				continue
+			}
+			var di: I64 = 0
+			for di < sec.directives.Len() {
+				let d = sec.directives[di]
+				di += 1
+				if d.key == "hostname" && hostName.Len() == 0 {
+					hostName = d.value
+				} else if d.key == "user" && user.Len() == 0 {
+					user = d.value
+				} else if d.key == "port" && !hasPort {
+					match ParsePortU16(d.value) {
+						.Some(p) => {
+							port = p
+							hasPort = true
+						}
+						.None => {}
+					}
+				} else if d.key == "identityfile" {
+					identityFiles.Push(ExpandTildePath(d.value, homeDir))
+				} else if d.key == "identityagent" && identityAgent.Len() == 0 {
+					identityAgent = ExpandTildePath(d.value, homeDir)
+				} else if d.key == "proxyjump" && proxyJump.Len() == 0 {
+					proxyJump = d.value
+				} else if d.key == "stricthostkeychecking" && strictHostKeyChecking.Len() == 0 {
+					strictHostKeyChecking = d.value
+				} else if d.key == "userknownhostsfile" && userKnownHostsFile.Len() == 0 {
+					userKnownHostsFile = ExpandTildePath(d.value, homeDir)
+				} else if d.key == "connecttimeout" && !hasTimeout {
+					match ParseNonNegI64(d.value) {
+						.Some(secs) => {
+							connectTimeoutSec = secs
+							hasTimeout = true
+						}
+						.None => {}
+					}
+				}
+			}
+		}
+
+		if hostName.Len() == 0 {
+			hostName = alias
+		}
+
+		SshHostEntry{
+			alias: alias
+			hostName: hostName
+			user: user
+			port: port
+			identityFiles: identityFiles
+			identityAgent: identityAgent
+			proxyJump: proxyJump
+			strictHostKeyChecking: strictHostKeyChecking
+			userKnownHostsFile: userKnownHostsFile
+			connectTimeoutSec: connectTimeoutSec
+		}
+	}
+}
+
+/// Evaluates an OpenSSH `Host` pattern list against `candidate`.
+///
+/// Any matching negated pattern (`!pat`) immediately rejects the match;
+/// otherwise at least one positive pattern must match.
+pub fun MatchHostPatterns(patterns: Slice[String], candidate: String) -> Bool {
+	var matchedPositive = false
+	var i: I64 = 0
+	for i < patterns.Len() {
+		let pat = patterns[i]
+		i += 1
+		if pat.Len() == 0 {
+			continue
+		}
+		if pat.StartsWith("!") {
+			let inner = pat.Slice(1, pat.Len())
+			if inner.Len() > 0 && MatchGlob(inner, candidate) {
+				return false
+			}
+		} else {
+			if MatchGlob(pat, candidate) {
+				matchedPositive = true
+			}
+		}
+	}
+	matchedPositive
+}
+
+/// Iterative glob matcher supporting `*` (zero or more bytes) and `?` (any single byte).
+pub fun MatchGlob(pattern: String, text: String) -> Bool {
+	let p = pattern.Bytes()
+	let s = text.Bytes()
+	let pn = p.Len()
+	let sn = s.Len()
+	var pi: I64 = 0
+	var si: I64 = 0
+	var starIdx: I64 = -1
+	var matchIdx: I64 = 0
+
+	for si < sn {
+		if pi < pn && (p[pi] == b'?' || p[pi] == s[si]) {
+			pi += 1
+			si += 1
+		} else if pi < pn && p[pi] == b'*' {
+			starIdx = pi
+			matchIdx = si
+			pi += 1
+		} else if starIdx != -1 {
+			pi = starIdx + 1
+			matchIdx += 1
+			si = matchIdx
+		} else {
+			return false
+		}
+	}
+	for pi < pn && p[pi] == b'*' {
+		pi += 1
+	}
+	pi == pn
+}
+
+struct KeyValuePair {
+	key: String
+	value: String
+}
+
+fun StripUnquotedComment(line: String) -> String {
+	let bs = line.Bytes()
+	let n = bs.Len()
+	var quote: U8 = 0u8
+	var i: I64 = 0
+	for i < n {
+		let b = bs[i]
+		if quote != 0u8 {
+			if b == quote {
+				quote = 0u8
+			}
+		} else {
+			if b == b'"' || b == b'\'' {
+				quote = b
+			} else if b == b'#' {
+				if i == 0 || bs[i - 1] == b' ' || bs[i - 1] == b'\t' {
+					return line.Slice(0, i)
+				}
+			}
+		}
+		i += 1
+	}
+	line
+}
+
+fun SplitConfigKeyValue(line: String) -> KeyValuePair {
+	let bs = line.Bytes()
+	let n = bs.Len()
+	var i: I64 = 0
+	for i < n && bs[i] != b' ' && bs[i] != b'\t' && bs[i] != b'=' {
+		i += 1
+	}
+	let key = line.Slice(0, i)
+	for i < n && (bs[i] == b' ' || bs[i] == b'\t') {
+		i += 1
+	}
+	if i < n && bs[i] == b'=' {
+		i += 1
+		for i < n && (bs[i] == b' ' || bs[i] == b'\t') {
+			i += 1
+		}
+	}
+	let value = if i < n { line.Slice(i, n) } else { "" }
+	KeyValuePair{ key: key; value: value }
+}
+
+fun TokenizeConfigArgs(s: String) -> List[String] {
+	let out: List[String] = []
+	let bs = s.Bytes()
+	let n = bs.Len()
+	var i: I64 = 0
+	for i < n {
+		for i < n && (bs[i] == b' ' || bs[i] == b'\t') {
+			i += 1
+		}
+		if i >= n {
+			break
+		}
+		if bs[i] == b'"' || bs[i] == b'\'' {
+			let q = bs[i]
+			i += 1
+			let start = i
+			for i < n && bs[i] != q {
+				i += 1
+			}
+			out.Push(s.Slice(start, i))
+			if i < n {
+				i += 1
+			}
+		} else {
+			let start = i
+			for i < n && bs[i] != b' ' && bs[i] != b'\t' {
+				i += 1
+			}
+			out.Push(s.Slice(start, i))
+		}
+	}
+	out
+}
+
+fun UnquoteConfigValue(s: String) -> String {
+	if s.Len() >= 2 {
+		let bs = s.Bytes()
+		let first = bs[0]
+		let last = bs[bs.Len() - 1]
+		if (first == b'"' && last == b'"') || (first == b'\'' && last == b'\'') {
+			return s.Slice(1, s.Len() - 1)
+		}
+	}
+	s
+}
+
+fun AsciiToLower(s: String) -> String {
+	let bs = s.Bytes()
+	let n = bs.Len()
+	let out = List[U8].WithCapacity(n)
+	var i: I64 = 0
+	for i < n {
+		let b = bs[i]
+		if b >= b'A' && b <= b'Z' {
+			out.Push(b + 32u8)
+		} else {
+			out.Push(b)
+		}
+		i += 1
+	}
+	String.FromBytes(out.AsSlice())
+}
+
+fun ParsePortU16(s: String) -> ?U16 {
+	match ParseNonNegI64(s) {
+		.Some(v) => {
+			if v >= 1 && v <= 65535 {
+				return .Some(v as U16)
+			}
+			.None
+		}
+		.None => .None
+	}
+}
+
+fun ParseNonNegI64(s: String) -> ?I64 {
+	let bs = s.Bytes()
+	if bs.Len() == 0 || bs.Len() > 18 {
+		return .None
+	}
+	var acc: I64 = 0
+	var i: I64 = 0
+	for i < bs.Len() {
+		let b = bs[i]
+		if b < b'0' || b > b'9' {
+			return .None
+		}
+		acc = acc * 10 + (b - b'0') as I64
+		i += 1
+	}
+	.Some(acc)
+}
+
+fun HasNulByte(s: String) -> Bool {
+	let bs = s.Bytes()
+	var i: I64 = 0
+	for i < bs.Len() {
+		if bs[i] == 0u8 {
+			return true
+		}
+		i += 1
+	}
+	false
+}

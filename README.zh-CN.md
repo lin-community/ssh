@@ -2,7 +2,7 @@
 
 [English](README.md) | 简体中文
 
-纯 Lin 实现的 RFC 4251–4254 SSH-2 客户端库，内置 `curve25519-sha256` 密钥交换、双 AEAD 加密传输（`aes256-gcm@openssh.com` 与 `chacha20-poly1305@openssh.com`）、默认 **Fail-Closed** `known_hosts` 主机指纹校验、多路复用 `session` 通道（`Exec` / `ExecWithEnv`）以及 SFTP v3（`ReadFile`、`WriteFile`、`ReadDir`、`Stat`、`Mkdir`、`Remove`）。要求 Lin `>=0.22.0`。
+纯 Lin 实现的 RFC 4251–4254 SSH-2 客户端库，内置 `curve25519-sha256` 密钥交换、双 AEAD 加密传输（`aes256-gcm@openssh.com` 与 `chacha20-poly1305@openssh.com`）、默认 **Fail-Closed** `known_hosts` 主机指纹校验、多路复用 `session` 通道（`Exec` / `ExecWithEnv`）、SFTP v3（`ReadFile`、`WriteFile`、`ReadDir`、`Stat`、`Mkdir`、`Remove`）、OpenSSH `~/.ssh/config` 解析、线程安全 `MuxPool` 与 SHA-256 原子写盘，以及 RFC 4254 §7.2 `direct-tcpip` 端口转发编解码与 SSRF 防护。要求 Lin `>=0.22.0-rc.2`。
 
 零外部依赖。Sans-IO 传输层、线协议编解码、KEX、AEAD、`known_hosts`、通道与 SFTP v3 核心全量零警告支持 `native`、`x86_64-linux`、`wasm32-wasi` 与 `js-none`；TCP 网络客户端通过 `@file:When(BuildTarget.HAS_NET)` 隔离。
 
@@ -14,6 +14,12 @@
 - **密钥交换与主机验签**：`curve25519-sha256` + `ssh-ed25519`，显式拦截 Ed25519 小阶点公钥与全零/低阶 X25519 共享密钥。
 - **敏感内存清零**：临时标量、共享密钥、派生密钥缓冲、认证报文与 AEAD 密钥表在关闭或作用域结束时显式调用 `std.crypto.Zeroize()` / `.Zeroize()` 清零。
 - **有界防炸弹解码**：全部线协议解析采用无溢出减法边界与硬上限（`MAX_SSH_PACKET_BYTES = 256 KiB`、`MAX_SFTP_PACKET_BYTES = 256 KiB`）。
+
+## `0.2.0` 新增特性
+
+- **OpenSSH 配置解析（`src/ssh_config.lin`）**：纯 Lin 实现 `ParseSshConfig` / `LoadSshConfig` / `SshConfig.ResolveHost`，解析 `SshHostEntry`（`hostName`、`user`、`port`、`identityFiles`、`identityAgent`、`proxyJump`、`strictHostKeyChecking`、`userKnownHostsFile`、`connectTimeoutSec`），支持 `*`/`?` 通配符、`!pattern` 取反、`=` 与空白键值分隔、注释与引号、`IdentityFile` 的 `~` 展开，严格遵循 OpenSSH 首次匹配优先（first-match-wins）语义。
+- **多路复用会话池与校验原子写盘（`src/mux_pool.lin`）**：线程安全 `MuxPool` 槽位跟踪（`AcquireSlot`、`ReleaseSlot`、`EvictHost`、`ActiveCount`、`IdleCount`、`CloseAll`）、有界输出截断 `CapOutputBytes` / `CapExecOutput`、常数时间 `VerifyTransferSha256`、Fail-Closed 原子写盘 `AtomicWriteVerifiedFile`（临时文件 + 回读 SHA-256 校验 + 原子重命名），以及 `ExecResultFromSftp` / `FormatReceiptJson`。
+- **RFC 4254 §7.2 端口转发与 SSRF 防护（`src/port_forward.lin`）**：提供 `DirectTcpipSpec`、`EncodeDirectTcpipOpen` / `DecodeDirectTcpipOpen` 线协议编解码，以及 Fail-Closed 的 `ValidateForwardTarget(host, port, allowLoopbackOnly)`，拦截端口 `0`、控制字符、混淆数字 IP、云元数据地址（`169.254.0.0/16`、`100.100.100.200`、`fd00:ec2::254`、`fe80::/10`、`metadata.google.internal`）及回环模式下的非回环目标。
 
 ## 快速开始
 

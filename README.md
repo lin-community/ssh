@@ -2,7 +2,7 @@
 
 English | [简体中文](README.zh-CN.md)
 
-Pure-Lin RFC 4251–4254 SSH-2 client library with `curve25519-sha256` key exchange, AEAD transport (`aes256-gcm@openssh.com` and `chacha20-poly1305@openssh.com`), mandatory Fail-Closed `known_hosts` host-key verification, multiplexed `session` channels (`Exec` / `ExecWithEnv`), and SFTP v3 (`ReadFile`, `WriteFile`, `ReadDir`, `Stat`, `Mkdir`, `Remove`). Requires Lin `>=0.22.0`.
+Pure-Lin RFC 4251–4254 SSH-2 client library with `curve25519-sha256` key exchange, AEAD transport (`aes256-gcm@openssh.com` and `chacha20-poly1305@openssh.com`), mandatory Fail-Closed `known_hosts` host-key verification, multiplexed `session` channels (`Exec` / `ExecWithEnv`), SFTP v3 (`ReadFile`, `WriteFile`, `ReadDir`, `Stat`, `Mkdir`, `Remove`), OpenSSH `~/.ssh/config` resolution, thread-safe `MuxPool` + SHA-256 atomic file writes, and RFC 4254 §7.2 `direct-tcpip` port-forwarding codecs with an SSRF guard. Requires Lin `>=0.22.0-rc.2`.
 
 Zero external dependencies. The Sans-IO transport, wire codec, KEX, AEAD, `known_hosts`, channel, and SFTP v3 core compile cleanly across `native`, `x86_64-linux`, `wasm32-wasi`, and `js-none`; TCP client I/O is gated with `@file:When(BuildTarget.HAS_NET)`.
 
@@ -14,6 +14,12 @@ Zero external dependencies. The Sans-IO transport, wire codec, KEX, AEAD, `known
 - **Key Exchange & Host Keys**: `curve25519-sha256` (RFC 8731) + `ssh-ed25519` (RFC 8709), rejecting small-order Ed25519 host keys and low-order/all-zero X25519 shared secrets.
 - **Memory Hygiene**: Ephemeral scalars, shared secrets, derived key buffers, auth request buffers, and AEAD cipher states are explicitly zeroized via `std.crypto.Zeroize()` / `.Zeroize()`.
 - **Bounded Decoding**: All wire readers enforce overflow-safe subtraction bounds and hard packet/string ceilings (`MAX_SSH_PACKET_BYTES = 256 KiB`, `MAX_SFTP_PACKET_BYTES = 256 KiB`).
+
+## New in `0.2.0`
+
+- **OpenSSH Config Parser (`src/ssh_config.lin`)**: Pure-Lin `ParseSshConfig` / `LoadSshConfig` / `SshConfig.ResolveHost` returning `SshHostEntry` (`hostName`, `user`, `port`, `identityFiles`, `identityAgent`, `proxyJump`, `strictHostKeyChecking`, `userKnownHostsFile`, `connectTimeoutSec`) with `*` / `?` wildcards, `!pattern` negation, `=` and whitespace separators, quoted values, `~` expansion via `$HOME`, and OpenSSH first-match-wins semantics.
+- **Multiplexed Session Pool & Verified Transfers (`src/mux_pool.lin`)**: Thread-safe `MuxPool` slot tracker (`AcquireSlot`, `ReleaseSlot`, `EvictHost`, `ActiveCount`, `IdleCount`, `CloseAll`), bounded `CapOutputBytes` / `CapExecOutput`, constant-time `VerifyTransferSha256`, fail-closed `AtomicWriteVerifiedFile` (temp file + read-back SHA-256 verify + atomic rename), and `ExecResultFromSftp` / `FormatReceiptJson`.
+- **RFC 4254 §7.2 Port Forwarding & SSRF Guard (`src/port_forward.lin`)**: `DirectTcpipSpec`, `EncodeDirectTcpipOpen` / `DecodeDirectTcpipOpen`, and fail-closed `ValidateForwardTarget(host, port, allowLoopbackOnly)` blocking port `0`, control characters, obfuscated numeric IPs, cloud metadata endpoints (`169.254.0.0/16`, `100.100.100.200`, `fd00:ec2::254`, `fe80::/10`, `metadata.google.internal`), and non-loopback targets in loopback-only mode.
 
 ## Quickstart
 
