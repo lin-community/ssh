@@ -151,9 +151,6 @@ jobs:
           python3 - <<'PY'
           import pathlib, sys
           ALLOWLIST = {
-              "src/aead.lin": 1069,
-              "src/client.lin": 982,
-              "src/kex.lin": 639,
               "src/ssh_net_test.lin": 993,
               "src/ssh_test.lin": 652,
           }

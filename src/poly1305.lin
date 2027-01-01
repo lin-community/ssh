@@ -1,0 +1,336 @@
+//! Pure constant-time RFC 8439 Poly1305 authenticator (26-bit limbs, zero lookup tables).
+
+import core.mem
+import std.crypto
+
+const POLY_MASK26: U64 = 0x03FFFFFFu64
+
+@Inline
+@NoGC
+fun ReadU64LEUnchecked(data: Slice[U8], off: I64) -> U64 {
+	let lo = (data[off] as U64) | ((data[off + 1] as U64) << 8u64) | ((data[off + 2] as U64) << 16u64) |
+		((data[off + 3] as U64) << 24u64)
+	let hi = ((data[off + 4] as U64) << 32u64) | ((data[off + 5] as U64) << 40u64) |
+		((data[off + 6] as U64) << 48u64) | ((data[off + 7] as U64) << 56u64)
+	lo | hi
+}
+
+/// Pure constant-time RFC 8439 Poly1305 authenticator (26-bit limbs, zero lookup tables).
+struct Poly1305 {
+	r0: U64
+	r1: U64
+	r2: U64
+	r3: U64
+	r4: U64
+	s1: U64
+	s2: U64
+	s3: U64
+	s4: U64
+	h0: U64
+	h1: U64
+	h2: U64
+	h3: U64
+	h4: U64
+	pad0: U64
+	pad1: U64
+	buf: Array[U8, 16]
+	bufLen: I64
+}
+
+def Poly1305 {
+	fun NewFromWords(otk: Array[U32, 16]) -> Poly1305 {
+		let t0 = (otk[0] & 0x0FFFFFFFu32) as U64
+		let t1 = (otk[1] & 0x0FFFFFFCu32) as U64
+		let t2 = (otk[2] & 0x0FFFFFFCu32) as U64
+		let t3 = (otk[3] & 0x0FFFFFFCu32) as U64
+
+		let r0 = t0 & POLY_MASK26
+		let r1 = ((t0 >> 26u64) | (t1 << 6u64)) & POLY_MASK26
+		let r2 = ((t1 >> 20u64) | (t2 << 12u64)) & POLY_MASK26
+		let r3 = ((t2 >> 14u64) | (t3 << 18u64)) & POLY_MASK26
+		let r4 = t3 >> 8u64
+
+		let pad0 = (otk[4] as U64) | ((otk[5] as U64) << 32u64)
+		let pad1 = (otk[6] as U64) | ((otk[7] as U64) << 32u64)
+
+		Poly1305{
+			r0: r0
+			r1: r1
+			r2: r2
+			r3: r3
+			r4: r4
+			s1: r1 * 5u64
+			s2: r2 * 5u64
+			s3: r3 * 5u64
+			s4: r4 * 5u64
+			h0: 0u64
+			h1: 0u64
+			h2: 0u64
+			h3: 0u64
+			h4: 0u64
+			pad0: pad0
+			pad1: pad1
+			buf: Array.Zero()
+			bufLen: 0
+		}
+	}
+
+	@NoGC
+	fun ProcessBlock(var self, lo: U64, hi: U64, hibit: U64) {
+		var h0 = self.h0 + (lo & POLY_MASK26)
+		var h1 = self.h1 + ((lo >> 26u64) & POLY_MASK26)
+		var h2 = self.h2 + (((lo >> 52u64) | (hi << 12u64)) & POLY_MASK26)
+		var h3 = self.h3 + ((hi >> 14u64) & POLY_MASK26)
+		var h4 = self.h4 + (hi >> 40u64) + hibit
+
+		let d0 = h0 * self.r0 + h1 * self.s4 + h2 * self.s3 + h3 * self.s2 + h4 * self.s1
+		var d1 = h0 * self.r1 + h1 * self.r0 + h2 * self.s4 + h3 * self.s3 + h4 * self.s2
+		var d2 = h0 * self.r2 + h1 * self.r1 + h2 * self.r0 + h3 * self.s4 + h4 * self.s3
+		var d3 = h0 * self.r3 + h1 * self.r2 + h2 * self.r1 + h3 * self.r0 + h4 * self.s4
+		var d4 = h0 * self.r4 + h1 * self.r3 + h2 * self.r2 + h3 * self.r1 + h4 * self.r0
+
+		var c = d0 >> 26u64
+		h0 = d0 & POLY_MASK26
+		d1 += c
+		c = d1 >> 26u64
+		h1 = d1 & POLY_MASK26
+		d2 += c
+		c = d2 >> 26u64
+		h2 = d2 & POLY_MASK26
+		d3 += c
+		c = d3 >> 26u64
+		h3 = d3 & POLY_MASK26
+		d4 += c
+		c = d4 >> 26u64
+		h4 = d4 & POLY_MASK26
+		h0 += c * 5u64
+		c = h0 >> 26u64
+		h0 &= POLY_MASK26
+		h1 += c
+
+		self.h0 = h0
+		self.h1 = h1
+		self.h2 = h2
+		self.h3 = h3
+		self.h4 = h4
+	}
+
+	@NoGC
+	// SAFETY: caller pins `p` with at least `blocks * 16` valid readable bytes.
+	unsafe fun UpdateBlocksPtr(var self, p: *U8, blocks: I64) {
+		var h0 = self.h0
+		var h1 = self.h1
+		var h2 = self.h2
+		var h3 = self.h3
+		var h4 = self.h4
+		let r0 = self.r0
+		let r1 = self.r1
+		let r2 = self.r2
+		let r3 = self.r3
+		let r4 = self.r4
+		let s1 = self.s1
+		let s2 = self.s2
+		let s3 = self.s3
+		let s4 = self.s4
+		let hibit = 1u64 << 24u64
+		var b: I64 = 0
+		var off: I64 = 0
+		for b < blocks {
+			// SAFETY: `off + 16 <= blocks * 16` within caller-pinned `p`.
+			let lo = unsafe mem.ReadUnaligned[U64]((p + off) as *U64)
+			// SAFETY: `off + 16 <= blocks * 16` within caller-pinned `p`.
+			let hi = unsafe mem.ReadUnaligned[U64]((p + off + 8) as *U64)
+			h0 += lo & POLY_MASK26
+			h1 += (lo >> 26u64) & POLY_MASK26
+			h2 += ((lo >> 52u64) | (hi << 12u64)) & POLY_MASK26
+			h3 += (hi >> 14u64) & POLY_MASK26
+			h4 += (hi >> 40u64) + hibit
+
+			let d0 = h0 * r0 + h1 * s4 + h2 * s3 + h3 * s2 + h4 * s1
+			var d1 = h0 * r1 + h1 * r0 + h2 * s4 + h3 * s3 + h4 * s2
+			var d2 = h0 * r2 + h1 * r1 + h2 * r0 + h3 * s4 + h4 * s3
+			var d3 = h0 * r3 + h1 * r2 + h2 * r1 + h3 * r0 + h4 * s4
+			var d4 = h0 * r4 + h1 * r3 + h2 * r2 + h3 * r1 + h4 * r0
+
+			var c = d0 >> 26u64
+			h0 = d0 & POLY_MASK26
+			d1 += c
+			c = d1 >> 26u64
+			h1 = d1 & POLY_MASK26
+			d2 += c
+			c = d2 >> 26u64
+			h2 = d2 & POLY_MASK26
+			d3 += c
+			c = d3 >> 26u64
+			h3 = d3 & POLY_MASK26
+			d4 += c
+			c = d4 >> 26u64
+			h4 = d4 & POLY_MASK26
+			h0 += c * 5u64
+			c = h0 >> 26u64
+			h0 &= POLY_MASK26
+			h1 += c
+			off += 16
+			b += 1
+		}
+		self.h0 = h0
+		self.h1 = h1
+		self.h2 = h2
+		self.h3 = h3
+		self.h4 = h4
+	}
+
+	fun Update(var self, data: Slice[U8]) {
+		let n = data.Len()
+		var off: I64 = 0
+		if self.bufLen > 0 {
+			let space = 16 - self.bufLen
+			let take = if n < space { n } else { space }
+			var i: I64 = 0
+			for i < take {
+				self.buf[self.bufLen + i] = data[i]
+				i += 1
+			}
+			self.bufLen += take
+			off += take
+			if self.bufLen == 16 {
+				let bs = self.buf.AsSlice()
+				self.ProcessBlock(ReadU64LEUnchecked(bs, 0), ReadU64LEUnchecked(bs, 8), 1u64 << 24u64)
+				self.bufLen = 0
+			}
+		}
+		let remBlocks = (n - off) / 16
+		if remBlocks > 0 {
+			// SAFETY: `off + remBlocks * 16 <= n == data.Len()`.
+			fixed (data) {
+				unsafe self.UpdateBlocksPtr(data.AsPtr() + off, remBlocks)
+			}
+			off += remBlocks * 16
+		}
+		if off < n {
+			let rem = n - off
+			var i: I64 = 0
+			for i < rem {
+				self.buf[i] = data[off + i]
+				i += 1
+			}
+			self.bufLen = rem
+		}
+	}
+
+	fun Finish(var self) -> Array[U8, 16] {
+		if self.bufLen > 0 {
+			var tail: Array[U8, 16] = Array.Zero()
+			var i: I64 = 0
+			for i < self.bufLen {
+				tail[i] = self.buf[i]
+				i += 1
+			}
+			tail[self.bufLen] = 1u8
+			let ts = tail.AsSlice()
+			self.ProcessBlock(ReadU64LEUnchecked(ts, 0), ReadU64LEUnchecked(ts, 8), 0u64)
+			self.bufLen = 0
+		}
+
+		var h0 = self.h0
+		var h1 = self.h1
+		var h2 = self.h2
+		var h3 = self.h3
+		var h4 = self.h4
+		var c = h1 >> 26u64
+		h1 &= POLY_MASK26
+		h2 += c
+		c = h2 >> 26u64
+		h2 &= POLY_MASK26
+		h3 += c
+		c = h3 >> 26u64
+		h3 &= POLY_MASK26
+		h4 += c
+		c = h4 >> 26u64
+		h4 &= POLY_MASK26
+		h0 += c * 5u64
+		c = h0 >> 26u64
+		h0 &= POLY_MASK26
+		h1 += c
+		c = h1 >> 26u64
+		h1 &= POLY_MASK26
+		h2 += c
+		c = h2 >> 26u64
+		h2 &= POLY_MASK26
+		h3 += c
+		c = h3 >> 26u64
+		h3 &= POLY_MASK26
+		h4 += c
+
+		var g0 = h0 + 5u64
+		c = g0 >> 26u64
+		g0 &= POLY_MASK26
+		var g1 = h1 + c
+		c = g1 >> 26u64
+		g1 &= POLY_MASK26
+		var g2 = h2 + c
+		c = g2 >> 26u64
+		g2 &= POLY_MASK26
+		var g3 = h3 + c
+		c = g3 >> 26u64
+		g3 &= POLY_MASK26
+		let g4 = h4 + c - (1u64 << 26u64)
+
+		// Constant-time select h if h < p, or g if h >= p
+		let mask = (g4 >> 63u64) - 1u64
+		let nmask = ~mask
+		h0 = (h0 & nmask) | (g0 & mask)
+		h1 = (h1 & nmask) | (g1 & mask)
+		h2 = (h2 & nmask) | (g2 & mask)
+		h3 = (h3 & nmask) | (g3 & mask)
+		h4 = (h4 & nmask) | (g4 & mask)
+
+		let f0 = h0 | (h1 << 26u64) | (h2 << 52u64)
+		let f1 = (h2 >> 12u64) | (h3 << 14u64) | (h4 << 40u64)
+		let out0 = f0 + self.pad0
+		let carry = ((f0 & self.pad0) | ((f0 | self.pad0) & ~out0)) >> 63u64
+		let out1 = f1 + self.pad1 + carry
+
+		let out: Array[U8, 16] = [
+			(out0 & 0xFFu64) as U8,
+			((out0 >> 8u64) & 0xFFu64) as U8,
+			((out0 >> 16u64) & 0xFFu64) as U8,
+			((out0 >> 24u64) & 0xFFu64) as U8,
+			((out0 >> 32u64) & 0xFFu64) as U8,
+			((out0 >> 40u64) & 0xFFu64) as U8,
+			((out0 >> 48u64) & 0xFFu64) as U8,
+			((out0 >> 56u64) & 0xFFu64) as U8,
+			(out1 & 0xFFu64) as U8,
+			((out1 >> 8u64) & 0xFFu64) as U8,
+			((out1 >> 16u64) & 0xFFu64) as U8,
+			((out1 >> 24u64) & 0xFFu64) as U8,
+			((out1 >> 32u64) & 0xFFu64) as U8,
+			((out1 >> 40u64) & 0xFFu64) as U8,
+			((out1 >> 48u64) & 0xFFu64) as U8,
+			((out1 >> 56u64) & 0xFFu64) as U8,
+		]
+		self.Zeroize()
+		out
+	}
+
+	fun Zeroize(var self) {
+		self.r0 = 0u64
+		self.r1 = 0u64
+		self.r2 = 0u64
+		self.r3 = 0u64
+		self.r4 = 0u64
+		self.s1 = 0u64
+		self.s2 = 0u64
+		self.s3 = 0u64
+		self.s4 = 0u64
+		self.h0 = 0u64
+		self.h1 = 0u64
+		self.h2 = 0u64
+		self.h3 = 0u64
+		self.h4 = 0u64
+		self.pad0 = 0u64
+		self.pad1 = 0u64
+		crypto.Zeroize(self.buf.AsSlice())
+		self.bufLen = 0
+	}
+}

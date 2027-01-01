@@ -2,18 +2,24 @@
 
 English | [简体中文](README.zh-CN.md)
 
-Pure-Lin RFC 4251–4254 SSH-2 client library with `curve25519-sha256` key exchange, AEAD transport (`aes256-gcm@openssh.com` and `chacha20-poly1305@openssh.com`), mandatory Fail-Closed `known_hosts` host-key verification, multiplexed `session` channels (`Exec` / `ExecWithEnv`), SFTP v3 (`ReadFile`, `WriteFile`, `ReadDir`, `Stat`, `Mkdir`, `Remove`), OpenSSH `~/.ssh/config` resolution, thread-safe `MuxPool` + SHA-256 atomic file writes, and RFC 4254 §7.2 `direct-tcpip` port-forwarding codecs with an SSRF guard. Requires Lin `>=0.22.0-rc.2`.
+Pure-Lin RFC 4251–4254 SSH-2 client library with RFC 10042 `mlkem768x25519-sha256` hybrid post-quantum key exchange (default PQ-first via `lin-community/pqc`), `curve25519-sha256` fallback, AEAD transport (`aes256-gcm@openssh.com` and `chacha20-poly1305@openssh.com`), mandatory Fail-Closed `known_hosts` host-key verification, multiplexed `session` channels (`Exec` / `ExecWithEnv`), SFTP v3 (`ReadFile`, `WriteFile`, `ReadDir`, `Stat`, `Mkdir`, `Remove`), OpenSSH `~/.ssh/config` resolution, thread-safe `MuxPool` + SHA-256 atomic file writes, and RFC 4254 §7.2 `direct-tcpip` port-forwarding codecs with an SSRF guard. Requires Lin `>=0.22.0`.
 
-Zero external dependencies. The Sans-IO transport, wire codec, KEX, AEAD, `known_hosts`, channel, and SFTP v3 core compile cleanly across `native`, `x86_64-linux`, `wasm32-wasi`, and `js-none`; TCP client I/O is gated with `@file:When(BuildTarget.HAS_NET)`.
+Pure Lin (single dependency: `lin-community/pqc ^0.2.5`, zero FFI). The Sans-IO transport, wire codec, KEX, AEAD, `known_hosts`, channel, and SFTP v3 core compile cleanly across `native`, `x86_64-linux`, `wasm32-wasi`, and `js-none`; TCP client I/O is gated with `@file:When(BuildTarget.HAS_NET)`.
 
 ## Security Model
 
 - **Mandatory Fail-Closed `known_hosts`**: Connections to unknown hosts return `SshErrorKind.HostKeyUnknown` and changed/mismatched host keys return `SshErrorKind.HostKeyMismatch`. Blind Trust-On-First-Use (TOFU) is intentionally absent.
 - **Modern AEAD-only transport**: Negotiates `aes256-gcm@openssh.com` (RFC 5647 / OpenSSH via `std.crypto.AesGcm`) or `chacha20-poly1305@openssh.com` (OpenSSH `PROTOCOL.chacha20poly1305`, 4-way `core.simd.U32x4` constant-time ARX + 26-bit limb Poly1305 with zero secret-indexed lookup tables). Authentication tags are verified in constant time strictly before decryption.
 - **Zero-Allocation Transport & SFTP Codecs**: Reusable-buffer `SshTransport.EncodePacketWithScratch` / `DecodePacketInto` (with automatic volatile scratch zeroization), single-buffer SFTP v3 encoders, and zero-alloc `EncodeSftpWriteInto` / `TryDecodeSftpFrameSpan` (`SftpFrameSpan`).
-- **Key Exchange & Host Keys**: `curve25519-sha256` (RFC 8731) + `ssh-ed25519` (RFC 8709), rejecting small-order Ed25519 host keys and low-order/all-zero X25519 shared secrets.
-- **Memory Hygiene**: Ephemeral scalars, shared secrets, derived key buffers, auth request buffers, and AEAD cipher states are explicitly zeroized via `std.crypto.Zeroize()` / `.Zeroize()`.
+- **Key Exchange & Host Keys**: RFC 10042 `mlkem768x25519-sha256` hybrid PQ KEX (preferred by default, `string(K)` encoding per OpenSSH `kexmlkem768x25519.c`, FIPS 203 implicit rejection) + `curve25519-sha256` (RFC 8731) fallback + `ssh-ed25519` (RFC 8709), rejecting small-order Ed25519 host keys and low-order/all-zero X25519 shared secrets.
+- **Memory Hygiene**: Ephemeral scalars, hybrid decapsulation keys, shared secrets, derived key buffers, auth request buffers, and AEAD cipher states are explicitly zeroized via `std.crypto.Zeroize()` / `.Zeroize()`.
 - **Bounded Decoding**: All wire readers enforce overflow-safe subtraction bounds and hard packet/string ceilings (`MAX_SSH_PACKET_BYTES = 256 KiB`, `MAX_SFTP_PACKET_BYTES = 256 KiB`).
+
+## New in `0.3.0`
+
+- **RFC 10042 Hybrid Post-Quantum KEX (`src/kex_pq.lin`)**: Integrates `lin-community/pqc ^0.2.5` for OpenSSH-compatible `mlkem768x25519-sha256` (`C_INIT` 1216 B, `S_REPLY` 1120 B, `K = SHA-256(ML-KEM-768 ss || X25519 ss)`, `string(K)` exchange hash and KDF encoding). `SshClient.Connect` prefers PQ by default with automatic `curve25519-sha256` fallback; pass `preferredKexAlgs: [ssh.KEX_ALG_MLKEM768_X25519]` to enforce PQ-only connections. `BuildDefaultKexInit` stays classical-only for backward compatibility.
+- **Server-Side Hybrid Helper**: Adds `BuildServerKexInit` and `CompleteServerHybridKex` for PQ-capable pure-Lin SSH servers.
+- **Module Decomposition (`<= 600L`)**: Split `aead.lin` (`chacha20.lin` + `poly1305.lin` + `aead.lin`) and `client.lin` (`client.lin` + `sftp_client.lin`), clearing all non-test source files from the CI line-limit allowlist.
 
 ## New in `0.2.0`
 

@@ -87,6 +87,17 @@ pub const MAX_SFTP_READ_CHUNK: I64 = 32768
 pub const MAX_SFTP_WRITE_CHUNK: I64 = 32768
 pub const MAX_AEAD_PACKETS_PER_KEY: U64 = 0x40000000u64
 
+/// RFC 10042 / OpenSSH hybrid post-quantum and classical key exchange algorithm names.
+pub const KEX_ALG_MLKEM768_X25519: String = "mlkem768x25519-sha256"
+pub const KEX_ALG_CURVE25519: String = "curve25519-sha256"
+pub const KEX_ALG_CURVE25519_LIBSSH: String = "curve25519-sha256@libssh.org"
+
+/// RFC 10042 hybrid key exchange message types and wire sizes.
+pub const SSH_MSG_KEX_HYBRID_INIT: U8 = 30u8
+pub const SSH_MSG_KEX_HYBRID_REPLY: U8 = 31u8
+pub const MLKEM768_X25519_CLIENT_INIT_BYTES: I64 = 1216
+pub const MLKEM768_X25519_SERVER_REPLY_BYTES: I64 = 1120
+
 /// OpenSSH strict-KEX pseudo-algorithms (CVE-2023-48795 Terrapin mitigation).
 pub const KEX_STRICT_CLIENT: String = "kex-strict-c-v00@openssh.com"
 pub const KEX_STRICT_SERVER: String = "kex-strict-s-v00@openssh.com"

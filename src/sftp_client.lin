@@ -1,0 +1,397 @@
+//! High-level SFTP v3 session over an active `SshClient` `session` channel.
+
+@file:When(BuildTarget.HAS_NET)
+
+def SshClient {
+	/// Opens an SFTP v3 subsystem session over a dedicated `session` channel.
+	pub fun OpenSftp(var self) -> SftpSession ! SshError {
+		if self.closed {
+			return .Err(SshError.New(.Closed, "client: connection is closed"))
+		}
+		let ch = try self.OpenSessionChannel()
+		let subReq = EncodeChannelSubsystemRequest(ch.remoteId, "sftp", true)
+		try self.SendPacket(subReq.AsSlice())
+		for {
+			let pkt = try self.RecvNextTransportPacket()
+			if pkt[0] == SSH_MSG_CHANNEL_SUCCESS {
+				break
+			}
+			if pkt[0] == SSH_MSG_CHANNEL_FAILURE {
+				return .Err(SshError.New(.SftpError, "sftp: server rejected sftp subsystem"))
+			}
+			if pkt[0] == SSH_MSG_CHANNEL_WINDOW_ADJUST {
+				continue
+			}
+			return .Err(SshError.New(.SftpError, "sftp: unexpected reply while opening subsystem"))
+		}
+		var sess = SftpSession{
+			localId: ch.localId
+			remoteId: ch.remoteId
+			remoteWindow: ch.remoteWindow
+			maxPacket: ch.remoteMaxPacket
+			localWindowConsumed: 0u32
+			nextReqId: 1u32
+			rxBuf: List[U8].WithCapacity(8192)
+		}
+		let initPkt = EncodeSftpInit()
+		let chInit = EncodeChannelData(sess.remoteId, initPkt.AsSlice())
+		try self.SendPacket(chInit.AsSlice())
+		let initLen = initPkt.Len() as U32
+		if sess.remoteWindow >= initLen {
+			sess.remoteWindow -= initLen
+		} else {
+			sess.remoteWindow = 0u32
+		}
+		var verBody: List[U8] = []
+		for {
+			match try TryDecodeSftpFrame(sess.rxBuf.AsSlice()) {
+				.Some(frame) => {
+					let rem = sess.rxBuf.Len() - frame.consumed
+					let next = List[U8].WithCapacity(if rem > 4096 { rem } else { 4096 })
+					if rem > 0 {
+						next.AppendSlice(sess.rxBuf.AsSlice()[frame.consumed..sess.rxBuf.Len()])
+					}
+					sess.rxBuf = next
+					verBody = frame.body
+					break
+				}
+				.None => {}
+			}
+			let pkt = try self.RecvNextTransportPacket()
+			if pkt[0] == SSH_MSG_CHANNEL_DATA {
+				var dr = WireReader.New(pkt.AsSlice())
+				_ = try dr.ReadU8()
+				let recip = try dr.ReadU32()
+				let chunk = try dr.ReadBytes(MAX_SSH_PACKET_BYTES)
+				if recip == sess.localId {
+					sess.rxBuf.AppendSlice(chunk)
+				}
+			} else if pkt[0] == SSH_MSG_CHANNEL_EOF || pkt[0] == SSH_MSG_CHANNEL_CLOSE {
+				return .Err(SshError.New(.Closed, "sftp: channel closed during INIT handshake"))
+			}
+		}
+		var r = WireReader.New(verBody.AsSlice())
+		if try r.ReadU8() != SSH_FXP_VERSION {
+			return .Err(SshError.New(.SftpError, "sftp: expected SSH_FXP_VERSION"))
+		}
+		if try r.ReadU32() < SFTP_VERSION_3 {
+			return .Err(SshError.New(.SftpError, "sftp: unsupported server SFTP version"))
+		}
+		.Ok(sess)
+	}
+}
+
+/// Active SFTP v3 session over an SSH-2 `session` channel.
+pub struct SftpSession {
+	localId: U32
+	remoteId: U32
+	remoteWindow: U32
+	maxPacket: U32
+	localWindowConsumed: U32
+	nextReqId: U32
+	rxBuf: List[U8]
+}
+
+def SftpSession {
+	/// Reads an entire remote file at `path` (bounded by `maxBytes`).
+	pub fun ReadFile(var self, var client: SshClient, path: String, maxBytes: I64) -> List[U8] ! SshError {
+		if maxBytes < 0 {
+			return .Err(SshError.New(.InvalidInput, "sftp: maxBytes must be >= 0"))
+		}
+		let handle = try self.OpenHandle(var client, path, SSH_FXF_READ)
+		let out: List[U8] = []
+		var offset: U64 = 0u64
+		for {
+			let reqId = self.AllocReqId()
+			let req = try EncodeSftpRead(reqId, handle.AsSlice(), offset, MAX_SFTP_READ_CHUNK as U32)
+			try self.SendRaw(var client, req.AsSlice())
+			let resp = try self.RecvPacket(var client)
+			let pt = resp[0]
+			if pt == SSH_FXP_STATUS {
+				let st = try DecodeSftpStatus(resp.AsSlice())
+				if st.code == SSH_FX_EOF {
+					break
+				}
+				_ = self.CloseHandle(var client, handle.AsSlice())
+				return .Err(SshError.New(.SftpError, "sftp read error: " + st.message))
+			}
+			if pt != SSH_FXP_DATA {
+				_ = self.CloseHandle(var client, handle.AsSlice())
+				return .Err(SshError.New(.SftpError, "sftp: unexpected response to READ"))
+			}
+			var r = WireReader.New(resp.AsSlice())
+			_ = try r.ReadU8()
+			let rId = try r.ReadU32()
+			if rId != reqId {
+				_ = self.CloseHandle(var client, handle.AsSlice())
+				return .Err(SshError.New(.SftpError, "sftp: READ request-id mismatch"))
+			}
+			let chunk = try r.ReadBytes(MAX_SFTP_PACKET_BYTES)
+			if chunk.Len() == 0 {
+				break
+			}
+			if chunk.Len() > maxBytes - out.Len() {
+				_ = self.CloseHandle(var client, handle.AsSlice())
+				return .Err(SshError.New(.LimitExceeded, "sftp: remote file exceeds maxBytes limit"))
+			}
+			out.AppendSlice(chunk)
+			offset += chunk.Len() as U64
+		}
+		try self.CloseHandle(var client, handle.AsSlice())
+		.Ok(out)
+	}
+
+	/// Creates or truncates a remote file at `path` and writes `data`.
+	pub fun WriteFile(var self, var client: SshClient, path: String, data: Slice[U8]) -> Unit ! SshError {
+		let flags = SSH_FXF_WRITE | SSH_FXF_CREAT | SSH_FXF_TRUNC
+		let handle = try self.OpenHandle(var client, path, flags)
+		var off: I64 = 0
+		let n = data.Len()
+		for off < n {
+			let rem = n - off
+			let chunkLen = if rem > MAX_SFTP_WRITE_CHUNK {
+				MAX_SFTP_WRITE_CHUNK
+			} else {
+				rem
+			}
+			let reqId = self.AllocReqId()
+			let req = try EncodeSftpWrite(reqId, handle.AsSlice(), off as U64, data[off..off + chunkLen])
+			try self.SendRaw(var client, req.AsSlice())
+			let resp = try self.RecvPacket(var client)
+			let st = try DecodeSftpStatus(resp.AsSlice())
+			if st.requestId != reqId || st.code != SSH_FX_OK {
+				_ = self.CloseHandle(var client, handle.AsSlice())
+				return .Err(SshError.New(.SftpError, "sftp write failed: " + st.message))
+			}
+			off += chunkLen
+		}
+		try self.CloseHandle(var client, handle.AsSlice())
+		.Ok(.())
+	}
+
+	/// Returns file attributes for `path` (`SSH_FXP_STAT`).
+	pub fun Stat(var self, var client: SshClient, path: String) -> SftpAttrs ! SshError {
+		let reqId = self.AllocReqId()
+		let req = try EncodeSftpPathRequest(SSH_FXP_STAT, reqId, path)
+		try self.SendRaw(var client, req.AsSlice())
+		let resp = try self.RecvPacket(var client)
+		if resp[0] == SSH_FXP_STATUS {
+			let st = try DecodeSftpStatus(resp.AsSlice())
+			return .Err(SshError.New(.SftpError, "sftp stat failed: " + st.message))
+		}
+		if resp[0] != SSH_FXP_ATTRS {
+			return .Err(SshError.New(.SftpError, "sftp: expected SSH_FXP_ATTRS"))
+		}
+		var r = WireReader.New(resp.AsSlice())
+		_ = try r.ReadU8()
+		let rId = try r.ReadU32()
+		if rId != reqId {
+			return .Err(SshError.New(.SftpError, "sftp: STAT request-id mismatch"))
+		}
+		SftpAttrs.Decode(var r)
+	}
+
+	/// Lists directory entries under `path` (`SSH_FXP_OPENDIR` + `SSH_FXP_READDIR` loop + `SSH_FXP_CLOSE`).
+	pub fun ReadDir(var self, var client: SshClient, path: String) -> List[SftpDirEntry] ! SshError {
+		let reqId = self.AllocReqId()
+		let openReq = try EncodeSftpPathRequest(SSH_FXP_OPENDIR, reqId, path)
+		try self.SendRaw(var client, openReq.AsSlice())
+		let openResp = try self.RecvPacket(var client)
+		let handle = try self.ExpectHandle(openResp.AsSlice(), reqId)
+
+		let entries: List[SftpDirEntry] = []
+		for {
+			let rid = self.AllocReqId()
+			let rdReq = try EncodeSftpReadDir(rid, handle.AsSlice())
+			try self.SendRaw(var client, rdReq.AsSlice())
+			let resp = try self.RecvPacket(var client)
+			if resp[0] == SSH_FXP_STATUS {
+				let st = try DecodeSftpStatus(resp.AsSlice())
+				if st.code == SSH_FX_EOF {
+					break
+				}
+				_ = self.CloseHandle(var client, handle.AsSlice())
+				return .Err(SshError.New(.SftpError, "sftp readdir failed: " + st.message))
+			}
+			let batch = try DecodeSftpNameEntries(resp.AsSlice(), rid)
+			var bi: I64 = 0
+			for bi < batch.Len() {
+				entries.Push(batch[bi])
+				bi += 1
+			}
+		}
+		try self.CloseHandle(var client, handle.AsSlice())
+		.Ok(entries)
+	}
+
+	/// Removes a remote file (`SSH_FXP_REMOVE`).
+	pub fun Remove(var self, var client: SshClient, path: String) -> Unit ! SshError {
+		let reqId = self.AllocReqId()
+		let req = try EncodeSftpPathRequest(SSH_FXP_REMOVE, reqId, path)
+		try self.SendRaw(var client, req.AsSlice())
+		let resp = try self.RecvPacket(var client)
+		let st = try DecodeSftpStatus(resp.AsSlice())
+		if st.requestId != reqId || st.code != SSH_FX_OK {
+			return .Err(SshError.New(.SftpError, "sftp remove failed: " + st.message))
+		}
+		.Ok(.())
+	}
+
+	/// Creates a remote directory (`SSH_FXP_MKDIR`).
+	pub fun Mkdir(var self, var client: SshClient, path: String) -> Unit ! SshError {
+		let reqId = self.AllocReqId()
+		let req = try EncodeSftpMkdir(reqId, path, SftpAttrs{})
+		try self.SendRaw(var client, req.AsSlice())
+		let resp = try self.RecvPacket(var client)
+		let st = try DecodeSftpStatus(resp.AsSlice())
+		if st.requestId != reqId || st.code != SSH_FX_OK {
+			return .Err(SshError.New(.SftpError, "sftp mkdir failed: " + st.message))
+		}
+		.Ok(.())
+	}
+
+	/// Closes the underlying SFTP SSH channel.
+	pub fun Close(var self, var client: SshClient) {
+		let closePkt = EncodeChannelClose(self.remoteId)
+		_ = client.SendPacket(closePkt.AsSlice())
+	}
+
+	fun AllocReqId(var self) -> U32 {
+		let id = self.nextReqId
+		self.nextReqId += 1u32
+		id
+	}
+
+	fun OpenHandle(var self, var client: SshClient, path: String, pflags: U32) -> List[U8] ! SshError {
+		let reqId = self.AllocReqId()
+		let req = try EncodeSftpOpen(reqId, path, pflags, SftpAttrs{})
+		try self.SendRaw(var client, req.AsSlice())
+		let resp = try self.RecvPacket(var client)
+		self.ExpectHandle(resp.AsSlice(), reqId)
+	}
+
+	fun ExpectHandle(self, body: Slice[U8], expectedReqId: U32) -> List[U8] ! SshError {
+		if body[0] == SSH_FXP_STATUS {
+			let st = try DecodeSftpStatus(body)
+			return .Err(SshError.New(.SftpError, "sftp open failed: " + st.message))
+		}
+		if body[0] != SSH_FXP_HANDLE {
+			return .Err(SshError.New(.SftpError, "sftp: expected SSH_FXP_HANDLE"))
+		}
+		var r = WireReader.New(body)
+		_ = try r.ReadU8()
+		let rId = try r.ReadU32()
+		if rId != expectedReqId {
+			return .Err(SshError.New(.SftpError, "sftp: HANDLE request-id mismatch"))
+		}
+		let h = try r.ReadBytes(256)
+		let out = List[U8].WithCapacity(h.Len())
+		out.AppendSlice(h)
+		.Ok(out)
+	}
+
+	fun CloseHandle(var self, var client: SshClient, handle: Slice[U8]) -> Unit ! SshError {
+		let reqId = self.AllocReqId()
+		let req = try EncodeSftpClose(reqId, handle)
+		try self.SendRaw(var client, req.AsSlice())
+		let resp = try self.RecvPacket(var client)
+		let st = try DecodeSftpStatus(resp.AsSlice())
+		if st.requestId != reqId || st.code != SSH_FX_OK {
+			return .Err(SshError.New(.SftpError, "sftp close failed: " + st.message))
+		}
+		.Ok(.())
+	}
+
+	fun SendRaw(var self, var client: SshClient, data: Slice[U8]) -> Unit ! SshError {
+		var off: I64 = 0
+		let n = data.Len()
+		let maxChunk = if self.maxPacket > 0u32 && self.maxPacket as I64 < 32768 {
+			self.maxPacket as I64
+		} else {
+			32768
+		}
+		for off < n {
+			for self.remoteWindow == 0u32 {
+				let pkt = try client.RecvNextTransportPacket()
+				if pkt[0] == SSH_MSG_CHANNEL_WINDOW_ADJUST {
+					var r = WireReader.New(pkt.AsSlice())
+					_ = try r.ReadU8()
+					let recip = try r.ReadU32()
+					let add = try r.ReadU32()
+					if recip == self.localId {
+						self.remoteWindow += add
+					}
+				} else if pkt[0] == SSH_MSG_CHANNEL_DATA {
+					var r = WireReader.New(pkt.AsSlice())
+					_ = try r.ReadU8()
+					let recip = try r.ReadU32()
+					let chunk = try r.ReadBytes(MAX_SSH_PACKET_BYTES)
+					if recip == self.localId {
+						self.rxBuf.AppendSlice(chunk)
+					}
+				} else if pkt[0] == SSH_MSG_CHANNEL_CLOSE {
+					return .Err(SshError.New(.Closed, "sftp: channel closed while waiting for window"))
+				}
+			}
+			let rem = n - off
+			var take = if rem > maxChunk { maxChunk } else { rem }
+			if take as U32 > self.remoteWindow {
+				take = self.remoteWindow as I64
+			}
+			let pkt = EncodeChannelData(self.remoteId, data[off..off + take])
+			try client.SendPacket(pkt.AsSlice())
+			self.remoteWindow -= take as U32
+			off += take
+		}
+		.Ok(.())
+	}
+
+	fun RecvPacket(var self, var client: SshClient) -> List[U8] ! SshError {
+		for {
+			match try TryDecodeSftpFrame(self.rxBuf.AsSlice()) {
+				.Some(frame) => {
+					let rem = self.rxBuf.Len() - frame.consumed
+					let next = List[U8].WithCapacity(if rem > 4096 { rem } else { 4096 })
+					if rem > 0 {
+						next.AppendSlice(self.rxBuf.AsSlice()[frame.consumed..self.rxBuf.Len()])
+					}
+					self.rxBuf = next
+					return .Ok(frame.body)
+				}
+				.None => {}
+			}
+			let pkt = try client.RecvNextTransportPacket()
+			let mt = pkt[0]
+			if mt == SSH_MSG_CHANNEL_DATA {
+				var r = WireReader.New(pkt.AsSlice())
+				_ = try r.ReadU8()
+				let recip = try r.ReadU32()
+				let chunk = try r.ReadBytes(MAX_SSH_PACKET_BYTES)
+				if recip == self.localId {
+					self.rxBuf.AppendSlice(chunk)
+					self.localWindowConsumed += chunk.Len() as U32
+					if self.localWindowConsumed >= 131072u32 {
+						let adj = EncodeChannelWindowAdjust(self.remoteId, self.localWindowConsumed)
+						try client.SendPacket(adj.AsSlice())
+						self.localWindowConsumed = 0u32
+					}
+				}
+				continue
+			}
+			if mt == SSH_MSG_CHANNEL_WINDOW_ADJUST {
+				var r = WireReader.New(pkt.AsSlice())
+				_ = try r.ReadU8()
+				let recip = try r.ReadU32()
+				let add = try r.ReadU32()
+				if recip == self.localId {
+					self.remoteWindow += add
+				}
+				continue
+			}
+			if mt == SSH_MSG_CHANNEL_EOF || mt == SSH_MSG_CHANNEL_CLOSE {
+				return .Err(SshError.New(.Closed, "sftp: channel closed before SFTP response"))
+			}
+		}
+		.Err(SshError.New(.Closed, "sftp: closed"))
+	}
+}

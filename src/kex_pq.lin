@@ -1,0 +1,306 @@
+//! RFC 10042 / OpenSSH `mlkem768x25519-sha256` hybrid post-quantum key exchange.
+//!
+//! Wire format and key derivation match OpenSSH `kexmlkem768x25519.c` / `kexgen.c` byte-for-byte:
+//! - `C_INIT`  (1216 B): `ML-KEM-768 ek (1184 B) || X25519 pub (32 B)`
+//! - `S_REPLY` (1120 B): `ML-KEM-768 ct (1088 B) || X25519 pub (32 B)`
+//! - `K`       (32 B):   `SHA-256(ML-KEM-768 ss (32 B) || X25519 ss (32 B))`
+//! - `H`: `SHA-256(string(V_C) || string(V_S) || string(I_C) || string(I_S) || string(K_S) ||
+//!                 string(C_INIT) || string(S_REPLY) || string(K))` (`K` encoded as SSH `string`, NOT `mpint`!)
+//! - KDF: RFC 4253 §7.2 using `string(K)`.
+
+import pqc
+import std.crypto
+
+/// Ephemeral client key pair for `mlkem768x25519-sha256` (`C_INIT` = 1216 B, `dk` = 2432 B).
+pub struct EphemeralMlKem768X25519 {
+	kp: pqc.X25519MlKem768KeyPair
+}
+
+def EphemeralMlKem768X25519 {
+	/// Generates a fresh CSPRNG `mlkem768x25519-sha256` client ephemeral key pair.
+	pub fun Generate() -> EphemeralMlKem768X25519 ! SshError {
+		let kp = match pqc.X25519MlKem768KeyGen() {
+			.Ok(k) => k
+			.Err(e) => return .Err(SshError.New(.CryptoError, "kex-pq: keygen failed: " + e.ToString()))
+		}
+		.Ok(EphemeralMlKem768X25519{ kp: kp })
+	}
+
+	/// Deterministic key generation from 32-byte seeds `d`, `z`, and `x25519Priv` (for KAT tests).
+	pub fun FromSeeds(d: List[U8], z: List[U8], x25519Priv: List[U8]) -> EphemeralMlKem768X25519 ! SshError {
+		let kp = match pqc.X25519MlKem768KeyGenInternal(d, z, x25519Priv) {
+			.Ok(k) => k
+			.Err(e) => return .Err(SshError.New(.CryptoError, "kex-pq: deterministic keygen failed: " + e.ToString()))
+		}
+		.Ok(EphemeralMlKem768X25519{ kp: kp })
+	}
+
+	/// Returns the 1216-byte wire `C_INIT` blob (`ML-KEM-768 ek || X25519 pub`).
+	pub fun ClientInitBytes(self) -> Slice[U8] {
+		self.kp.ek.AsSlice()
+	}
+
+	/// Volatile-zeroizes the hybrid secret decapsulation key (`ML-KEM-768 dk || X25519 priv`).
+	pub fun Zeroize(var self) {
+		self.kp.Zeroize()
+	}
+}
+
+/// Parsed `SSH_MSG_KEX_HYBRID_REPLY` (message 31) for `mlkem768x25519-sha256`.
+pub struct KexHybridReply {
+	pub hostKeyBlob: List[U8]
+	pub serverReply: List[U8]
+	pub signatureBlob: List[U8]
+}
+
+/// Output of `CompleteServerHybridKex` (`keys.c2s` = client->server, `keys.s2c` = server->client).
+pub struct ServerHybridKexResult {
+	pub replyPacket: List[U8]
+	pub keys: DerivedSessionKeys
+}
+
+def ServerHybridKexResult {
+	/// Volatile-zeroizes derived session identifiers and both directional AEAD ciphers.
+	pub fun Zeroize(var self) {
+		self.keys.Zeroize()
+	}
+}
+
+/// Encodes `SSH_MSG_KEX_HYBRID_INIT` (message 30) carrying the 1216-byte `C_INIT`.
+pub fun EncodeKexHybridInit(clientInit: Slice[U8]) -> List[U8] ! SshError {
+	if clientInit.Len() != MLKEM768_X25519_CLIENT_INIT_BYTES {
+		return .Err(SshError.New(.KexFailed, "kex-pq: C_INIT must be 1216 bytes"))
+	}
+	let out = List[U8].WithCapacity(1 + 4 + MLKEM768_X25519_CLIENT_INIT_BYTES)
+	out.Push(SSH_MSG_KEX_HYBRID_INIT)
+	AppendSshBytes(out, clientInit)
+	.Ok(out)
+}
+
+/// Decodes `SSH_MSG_KEX_HYBRID_INIT` (message 30) and returns the 1216-byte `C_INIT`.
+pub fun DecodeKexHybridInit(payload: Slice[U8]) -> List[U8] ! SshError {
+	var r = WireReader.New(payload)
+	if try r.ReadU8() != SSH_MSG_KEX_HYBRID_INIT {
+		return .Err(SshError.New(.Protocol, "kex-pq: expected SSH_MSG_KEX_HYBRID_INIT"))
+	}
+	let cInit = try r.ReadBytes(MLKEM768_X25519_CLIENT_INIT_BYTES)
+	try r.ExpectEof()
+	if cInit.Len() != MLKEM768_X25519_CLIENT_INIT_BYTES {
+		return .Err(SshError.New(.KexFailed, "kex-pq: C_INIT must be 1216 bytes"))
+	}
+	let out = List[U8].WithCapacity(cInit.Len())
+	out.AppendSlice(cInit)
+	.Ok(out)
+}
+
+/// Encodes `SSH_MSG_KEX_HYBRID_REPLY` (message 31) carrying `hostKeyBlob`, 1120-byte `S_REPLY`, and `signatureBlob`.
+pub fun EncodeKexHybridReply(
+	hostKeyBlob: Slice[U8],
+	serverReply: Slice[U8],
+	signatureBlob: Slice[U8],
+) -> List[U8] ! SshError {
+	if serverReply.Len() != MLKEM768_X25519_SERVER_REPLY_BYTES {
+		return .Err(SshError.New(.KexFailed, "kex-pq: S_REPLY must be 1120 bytes"))
+	}
+	let out = List[U8].WithCapacity(1 + 4 + hostKeyBlob.Len() + 4 + serverReply.Len() + 4 + signatureBlob.Len())
+	out.Push(SSH_MSG_KEX_HYBRID_REPLY)
+	AppendSshBytes(out, hostKeyBlob)
+	AppendSshBytes(out, serverReply)
+	AppendSshBytes(out, signatureBlob)
+	.Ok(out)
+}
+
+/// Decodes `SSH_MSG_KEX_HYBRID_REPLY` (message 31).
+pub fun DecodeKexHybridReply(payload: Slice[U8]) -> KexHybridReply ! SshError {
+	var r = WireReader.New(payload)
+	if try r.ReadU8() != SSH_MSG_KEX_HYBRID_REPLY {
+		return .Err(SshError.New(.Protocol, "kex-pq: expected SSH_MSG_KEX_HYBRID_REPLY"))
+	}
+	let hk = try r.ReadBytes(4096)
+	let sReply = try r.ReadBytes(MLKEM768_X25519_SERVER_REPLY_BYTES)
+	let sig = try r.ReadBytes(4096)
+	try r.ExpectEof()
+	if sReply.Len() != MLKEM768_X25519_SERVER_REPLY_BYTES {
+		return .Err(SshError.New(.KexFailed, "kex-pq: S_REPLY must be 1120 bytes"))
+	}
+	let hkList = List[U8].WithCapacity(hk.Len())
+	if hk.Len() > 0 {
+		hkList.AppendSlice(hk)
+	}
+	let replyList = List[U8].WithCapacity(sReply.Len())
+	replyList.AppendSlice(sReply)
+	let sigList = List[U8].WithCapacity(sig.Len())
+	if sig.Len() > 0 {
+		sigList.AppendSlice(sig)
+	}
+	.Ok(KexHybridReply{ hostKeyBlob: hkList; serverReply: replyList; signatureBlob: sigList })
+}
+
+/// Combines the 64-byte `ML-KEM-768 ss || X25519 ss` output via SHA-256 per RFC 10042.
+pub fun ComputeHybridSharedSecret(rawCombined64: Slice[U8]) -> Array[U8, 32] ! SshError {
+	if rawCombined64.Len() != pqc.X25519_MLKEM768_SS_SIZE {
+		return .Err(SshError.New(.KexFailed, "kex-pq: combined shared secret must be 64 bytes"))
+	}
+	.Ok(crypto.Sha256(rawCombined64))
+}
+
+/// Computes the RFC 10042 `mlkem768x25519-sha256` exchange hash `H`:
+/// `SHA-256(string(V_C) || string(V_S) || string(I_C) || string(I_S) || string(K_S) ||
+///          string(C_INIT) || string(S_REPLY) || string(K))`, where `K` is SSH `string`-encoded.
+pub fun ComputeHybridExchangeHash(
+	clientBanner: String,
+	serverBanner: String,
+	clientKexInit: Slice[U8],
+	serverKexInit: Slice[U8],
+	hostKeyBlob: Slice[U8],
+	clientInit: Slice[U8],
+	serverReply: Slice[U8],
+	sharedSecret: Array[U8, 32],
+) -> Array[U8, 32] {
+	let cap = 64 + clientBanner.Len() + serverBanner.Len() + clientKexInit.Len() + serverKexInit.Len() +
+		hostKeyBlob.Len() + clientInit.Len() + serverReply.Len() + 48
+	let buf = List[U8].WithCapacity(cap)
+	AppendSshString(buf, clientBanner)
+	AppendSshString(buf, serverBanner)
+	AppendSshBytes(buf, clientKexInit)
+	AppendSshBytes(buf, serverKexInit)
+	AppendSshBytes(buf, hostKeyBlob)
+	AppendSshBytes(buf, clientInit)
+	AppendSshBytes(buf, serverReply)
+	AppendSshBytes(buf, sharedSecret.AsSlice())
+	let digest = crypto.Sha256(buf.AsSlice())
+	crypto.Zeroize(buf.AsSlice())
+	digest
+}
+
+/// Derives `neededBytes` of key material per RFC 4253 §7.2 using SSH `string(K)` encoding
+/// (required by RFC 10042 `mlkem768x25519-sha256`, NOT `mpint(K)`).
+pub fun DeriveHybridKeyMaterial(
+	sharedSecret: Array[U8, 32],
+	exchangeHash: Array[U8, 32],
+	letter: U8,
+	sessionId: Array[U8, 32],
+	neededBytes: I64,
+) -> List[U8] {
+	let encodedK = List[U8].WithCapacity(36)
+	AppendSshBytes(encodedK, sharedSecret.AsSlice())
+	defer {
+		crypto.Zeroize(encodedK.AsSlice())
+	}
+	DeriveKeyMaterialEncodedK(encodedK.AsSlice(), exchangeHash, letter, sessionId, neededBytes)
+}
+
+/// Completes client-side `mlkem768x25519-sha256` verification and RFC 4253 §7.2 key derivation.
+///
+/// Enforces:
+/// 1. Small-order Ed25519 host key rejection and mandatory Fail-Closed `knownHosts.Verify`;
+/// 2. Exact `C_INIT` (1216 B) and `S_REPLY` (1120 B) lengths;
+/// 3. FIPS 203 implicit rejection + low-order X25519 point rejection via `pqc.X25519MlKem768Decaps`;
+/// 4. Strict `Ed25519Verify` over exchange hash `H` with `string(K)`;
+/// 5. Volatile zeroization of all intermediate secret material.
+pub fun CompleteClientHybridKex(
+	host: String,
+	port: U16,
+	knownHosts: KnownHosts,
+	algs: NegotiatedAlgs,
+	clientBanner: String,
+	serverBanner: String,
+	clientKexInit: Slice[U8],
+	serverKexInit: Slice[U8],
+	ephemeral: EphemeralMlKem768X25519,
+	reply: KexHybridReply,
+	existingSessionId: ?Array[U8, 32],
+) -> DerivedSessionKeys ! SshError {
+	if reply.serverReply.Len() != MLKEM768_X25519_SERVER_REPLY_BYTES {
+		return .Err(SshError.New(.KexFailed, "kex-pq: S_REPLY must be 1120 bytes"))
+	}
+	let hostPubKey = try ParseEd25519PublicKeyBlob(reply.hostKeyBlob.AsSlice())
+	try knownHosts.Verify(host, port, "ssh-ed25519", reply.hostKeyBlob.AsSlice())
+	let hostSig = try ParseEd25519SignatureBlob(reply.signatureBlob.AsSlice())
+
+	let rawCombined = match pqc.X25519MlKem768Decaps(ephemeral.kp.dk, reply.serverReply) {
+		.Ok(ss) => ss
+		.Err(e) => return .Err(SshError.New(.KexFailed, "kex-pq: decapsulation failed: " + e.ToString()))
+	}
+	defer {
+		crypto.Zeroize(rawCombined.AsSlice())
+	}
+	let shared = try ComputeHybridSharedSecret(rawCombined.AsSlice())
+	defer {
+		crypto.Zeroize(shared.AsSlice())
+	}
+	let exchangeHash = ComputeHybridExchangeHash(
+		clientBanner,
+		serverBanner,
+		clientKexInit,
+		serverKexInit,
+		reply.hostKeyBlob.AsSlice(),
+		ephemeral.ClientInitBytes(),
+		reply.serverReply.AsSlice(),
+		shared,
+	)
+	if !crypto.Ed25519Verify(hostPubKey, exchangeHash.AsSlice(), hostSig) {
+		return .Err(SshError.New(.KexFailed, "kex-pq: server ssh-ed25519 host signature verification failed"))
+	}
+	let encodedK = List[U8].WithCapacity(36)
+	AppendSshBytes(encodedK, shared.AsSlice())
+	defer {
+		crypto.Zeroize(encodedK.AsSlice())
+	}
+	DeriveDirectionalKeysFromEncodedK(encodedK.AsSlice(), algs, exchangeHash, existingSessionId)
+}
+
+/// Completes server-side `mlkem768x25519-sha256` encapsulation, signing, and key derivation.
+///
+/// The returned `keys.c2s` is for server inbound decryption (`'A'`/`'C'`) and `keys.s2c` is for
+/// server outbound encryption (`'B'`/`'D'`).
+pub fun CompleteServerHybridKex(
+	hostSeed: Array[U8, 32],
+	algs: NegotiatedAlgs,
+	clientBanner: String,
+	serverBanner: String,
+	clientKexInit: Slice[U8],
+	serverKexInit: Slice[U8],
+	clientInit: Slice[U8],
+	existingSessionId: ?Array[U8, 32],
+) -> ServerHybridKexResult ! SshError {
+	if clientInit.Len() != MLKEM768_X25519_CLIENT_INIT_BYTES {
+		return .Err(SshError.New(.KexFailed, "kex-pq: C_INIT must be 1216 bytes"))
+	}
+	let cInitList = List[U8].WithCapacity(clientInit.Len())
+	cInitList.AppendSlice(clientInit)
+	let enc = match pqc.X25519MlKem768Encaps(cInitList) {
+		.Ok(r) => r
+		.Err(e) => return .Err(SshError.New(.KexFailed, "kex-pq: encapsulation failed: " + e.ToString()))
+	}
+	defer {
+		enc.Zeroize()
+	}
+	let shared = try ComputeHybridSharedSecret(enc.sharedSecret.AsSlice())
+	defer {
+		crypto.Zeroize(shared.AsSlice())
+	}
+	let hostPub = crypto.Ed25519PublicKey(hostSeed)
+	let hostBlob = EncodeEd25519HostKeyBlob(hostPub)
+	let exchangeHash = ComputeHybridExchangeHash(
+		clientBanner,
+		serverBanner,
+		clientKexInit,
+		serverKexInit,
+		hostBlob.AsSlice(),
+		clientInit,
+		enc.ciphertext.AsSlice(),
+		shared,
+	)
+	let sig = crypto.Ed25519SignWithPublicKey(hostSeed, hostPub, exchangeHash.AsSlice())
+	let sigBlob = EncodeEd25519SignatureBlob(sig)
+	let replyPacket = try EncodeKexHybridReply(hostBlob.AsSlice(), enc.ciphertext.AsSlice(), sigBlob.AsSlice())
+
+	let encodedK = List[U8].WithCapacity(36)
+	AppendSshBytes(encodedK, shared.AsSlice())
+	defer {
+		crypto.Zeroize(encodedK.AsSlice())
+	}
+	let keys = try DeriveDirectionalKeysFromEncodedK(encodedK.AsSlice(), algs, exchangeHash, existingSessionId)
+	.Ok(ServerHybridKexResult{ replyPacket: replyPacket; keys: keys })
+}

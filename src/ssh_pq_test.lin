@@ -1,0 +1,461 @@
+//! Sans-IO unit, RFC 10042 wire/KDF golden checks, and adversarial security tests
+//! for `mlkem768x25519-sha256` hybrid post-quantum key exchange.
+
+@file:When(BuildTarget.IS_TEST)
+
+import pqc
+import std.crypto
+import std.testing
+
+fun PqSeed(base: U8) -> Array[U8, 32] {
+	var out: Array[U8, 32] = Array.Zero()
+	var i: I64 = 0
+	for i < 32 {
+		out[i] = (base as U32 + i as U32 * 7u32 & 0xFFu32) as U8
+		i += 1
+	}
+	out
+}
+
+fun PqSeedList(base: U8) -> List[U8] {
+	let arr = PqSeed(base)
+	let out = List[U8].WithCapacity(32)
+	out.AppendSlice(arr.AsSlice())
+	out
+}
+
+@Test
+fun TestPqKexNegotiationMatrixAndCompat(t: ^testing.Test) {
+	let ciphers: List[CipherSuite] = [.Aes256Gcm, .ChaCha20Poly1305]
+
+	// 1. Default client proposes PQ-first with classical fallback + strict-KEX.
+	let clientPq = MustOk(BuildClientKexInit(ciphers.AsSlice()))
+	t.Equal(clientPq.kexAlgs[0], KEX_ALG_MLKEM768_X25519)
+	t.Equal(clientPq.kexAlgs[1], KEX_ALG_CURVE25519)
+	t.Assert(HasStrictKexClient(clientPq))
+
+	// 2. Server with PQ + classical negotiates mlkem768x25519-sha256.
+	let serverPq = MustOk(BuildServerKexInit(ciphers.AsSlice(), true))
+	t.Assert(HasStrictKexServer(serverPq))
+	let negPq = MustOk(NegotiateKex(clientPq, serverPq))
+	t.Equal(negPq.kexAlg, KEX_ALG_MLKEM768_X25519)
+	t.Assert(IsHybridPqKex(negPq.kexAlg))
+
+	// 3. Classical-only server compatibility preserved via BuildDefaultKexInit.
+	let serverClassic = MustOk(BuildDefaultKexInit(ciphers.AsSlice()))
+	t.Equal(serverClassic.kexAlgs[0], KEX_ALG_CURVE25519)
+	t.Assert(!HasStrictKexServer(serverClassic))
+	let negClassic = MustOk(NegotiateKex(clientPq, serverClassic))
+	t.Equal(negClassic.kexAlg, KEX_ALG_CURVE25519)
+	t.Assert(!IsHybridPqKex(negClassic.kexAlg))
+
+	// 4. PQ-only client MUST fail-closed against classical-only server.
+	let onlyPq: List[String] = [KEX_ALG_MLKEM768_X25519]
+	let clientPqOnly = MustOk(BuildClientKexInitWithKexAlgs(onlyPq.AsSlice(), ciphers.AsSlice()))
+	match NegotiateKex(clientPqOnly, serverClassic) {
+		.Ok(_) => t.Fail("PQ-only client must reject classical-only server")
+		.Err(e) => ExpectSshErrKind(t, e, .KexFailed, "PQ-only vs classical")
+	}
+
+	// 5. Unsupported KEX preference is rejected cleanly.
+	let badKex: List[String] = ["diffie-hellman-group1-sha1"]
+	match BuildClientKexInitWithKexAlgs(badKex.AsSlice(), ciphers.AsSlice()) {
+		.Ok(_) => t.Fail("weak/unsupported KEX preference must be rejected")
+		.Err(e) => ExpectSshErrKind(t, e, .InvalidInput, "unsupported KEX pref")
+	}
+}
+
+@Test
+fun TestPqWireCodecBoundaries(t: ^testing.Test) {
+	var eph = MustOk(EphemeralMlKem768X25519.FromSeeds(PqSeedList(1u8), PqSeedList(2u8), PqSeedList(3u8)))
+	defer {
+		eph.Zeroize()
+	}
+	let initPkt = MustOk(EncodeKexHybridInit(eph.ClientInitBytes()))
+	t.Equal(initPkt.Len(), 1 + 4 + MLKEM768_X25519_CLIENT_INIT_BYTES)
+	let decodedInit = MustOk(DecodeKexHybridInit(initPkt.AsSlice()))
+	t.Assert(crypto.ConstantTimeEq(decodedInit.AsSlice(), eph.ClientInitBytes()))
+
+	// Wrong C_INIT lengths (1215, 1217).
+	let shortInit = List[U8].WithCapacity(1215)
+	shortInit.AppendSlice(eph.ClientInitBytes()[0..1215])
+	match EncodeKexHybridInit(shortInit.AsSlice()) {
+		.Ok(_) => t.Fail("must reject 1215-byte C_INIT")
+		.Err(e) => ExpectSshErrKind(t, e, .KexFailed, "1215B C_INIT")
+	}
+	let longInit = List[U8].WithCapacity(1217)
+	longInit.AppendSlice(eph.ClientInitBytes())
+	longInit.Push(0u8)
+	match EncodeKexHybridInit(longInit.AsSlice()) {
+		.Ok(_) => t.Fail("must reject 1217-byte C_INIT")
+		.Err(e) => ExpectSshErrKind(t, e, .KexFailed, "1217B C_INIT")
+	}
+
+	// Trailing bytes in wire packet rejected.
+	let trailingInit = List[U8].WithCapacity(initPkt.Len() + 1)
+	trailingInit.AppendSlice(initPkt.AsSlice())
+	trailingInit.Push(0xAAu8)
+	match DecodeKexHybridInit(trailingInit.AsSlice()) {
+		.Ok(_) => t.Fail("must reject trailing bytes in KEX_HYBRID_INIT")
+		.Err(e) => ExpectSshErrKind(t, e, .Protocol, "trailing C_INIT")
+	}
+
+	// Wrong message type rejected.
+	let wrongType = List[U8].WithCapacity(initPkt.Len())
+	wrongType.AppendSlice(initPkt.AsSlice())
+	wrongType[0] = SSH_MSG_KEXINIT
+	match DecodeKexHybridInit(wrongType.AsSlice()) {
+		.Ok(_) => t.Fail("must reject wrong msgType for KEX_HYBRID_INIT")
+		.Err(e) => ExpectSshErrKind(t, e, .Protocol, "wrong msgType C_INIT")
+	}
+
+	// S_REPLY length boundaries (1119, 1121, trailing bytes).
+	let hk = EncodeEd25519HostKeyBlob(crypto.Ed25519PublicKey(PqSeed(10u8)))
+	let sig: Array[U8, 64] = Array.Zero()
+	let sigBlob = EncodeEd25519SignatureBlob(sig)
+	let sReply = List[U8].WithCapacity(MLKEM768_X25519_SERVER_REPLY_BYTES)
+	var i: I64 = 0
+	for i < MLKEM768_X25519_SERVER_REPLY_BYTES {
+		sReply.Push((i & 0xFF) as U8)
+		i += 1
+	}
+	let replyPkt = MustOk(EncodeKexHybridReply(hk.AsSlice(), sReply.AsSlice(), sigBlob.AsSlice()))
+	let decReply = MustOk(DecodeKexHybridReply(replyPkt.AsSlice()))
+	t.Equal(decReply.serverReply.Len(), MLKEM768_X25519_SERVER_REPLY_BYTES)
+	t.Assert(crypto.ConstantTimeEq(decReply.serverReply.AsSlice(), sReply.AsSlice()))
+
+	match EncodeKexHybridReply(hk.AsSlice(), sReply.AsSlice()[0..1119], sigBlob.AsSlice()) {
+		.Ok(_) => t.Fail("must reject 1119-byte S_REPLY")
+		.Err(e) => ExpectSshErrKind(t, e, .KexFailed, "1119B S_REPLY")
+	}
+	let sReply1121 = List[U8].WithCapacity(1121)
+	sReply1121.AppendSlice(sReply.AsSlice())
+	sReply1121.Push(1u8)
+	match EncodeKexHybridReply(hk.AsSlice(), sReply1121.AsSlice(), sigBlob.AsSlice()) {
+		.Ok(_) => t.Fail("must reject 1121-byte S_REPLY")
+		.Err(e) => ExpectSshErrKind(t, e, .KexFailed, "1121B S_REPLY")
+	}
+	let replyTrailing = List[U8].WithCapacity(replyPkt.Len() + 1)
+	replyTrailing.AppendSlice(replyPkt.AsSlice())
+	replyTrailing.Push(0u8)
+	match DecodeKexHybridReply(replyTrailing.AsSlice()) {
+		.Ok(_) => t.Fail("must reject trailing bytes in KEX_HYBRID_REPLY")
+		.Err(e) => ExpectSshErrKind(t, e, .Protocol, "trailing S_REPLY")
+	}
+}
+
+@Test
+fun TestPqRfc10042StringEncodedKNotMpint(t: ^testing.Test) {
+	// Verify both MSB=1 (0x80...) and leading-zero (0x00...) shared secrets use 36-byte SSH string(K), NOT mpint(K).
+	let firstBytes: List[U8] = [0x80u8, 0x00u8]
+	let vc = "SSH-2.0-LinSSH_0.3"
+	let vs = "SSH-2.0-OpenSSH_10.6"
+	let ic: Slice[U8] = [SSH_MSG_KEXINIT, 1u8, 2u8, 3u8]
+	let isBytes: Slice[U8] = [SSH_MSG_KEXINIT, 4u8, 5u8, 6u8]
+	let ks: Slice[U8] = [0xAAu8, 0xBBu8]
+	let cInit: Slice[U8] = [0x11u8, 0x22u8, 0x33u8]
+	let sReply: Slice[U8] = [0x44u8, 0x55u8, 0x66u8]
+
+	for fb in firstBytes {
+		var k: Array[U8, 32] = Array.Zero()
+		k[0] = fb
+		var i: I64 = 1
+		for i < 32 {
+			k[i] = (i * 11 + 5) as U8
+			i += 1
+		}
+
+		// Golden H with explicit string(K) = u32(32) || K.
+		let manualStr = List[U8].WithCapacity(256)
+		AppendSshString(manualStr, vc)
+		AppendSshString(manualStr, vs)
+		AppendSshBytes(manualStr, ic)
+		AppendSshBytes(manualStr, isBytes)
+		AppendSshBytes(manualStr, ks)
+		AppendSshBytes(manualStr, cInit)
+		AppendSshBytes(manualStr, sReply)
+		AppendU32BE(manualStr, 32u32)
+		manualStr.AppendSlice(k.AsSlice())
+		let wantH = crypto.Sha256(manualStr.AsSlice())
+
+		let gotH = ComputeHybridExchangeHash(vc, vs, ic, isBytes, ks, cInit, sReply, k)
+		t.Assert(crypto.ConstantTimeEq(gotH.AsSlice(), wantH.AsSlice()), "H must encode K as 32-byte SSH string")
+
+		// Contrast against mpint(K) encoding — MUST differ for both 0x80 and 0x00 prefixes.
+		let manualMpint = List[U8].WithCapacity(256)
+		AppendSshString(manualMpint, vc)
+		AppendSshString(manualMpint, vs)
+		AppendSshBytes(manualMpint, ic)
+		AppendSshBytes(manualMpint, isBytes)
+		AppendSshBytes(manualMpint, ks)
+		AppendSshBytes(manualMpint, cInit)
+		AppendSshBytes(manualMpint, sReply)
+		AppendMpintUnsigned(manualMpint, k.AsSlice())
+		let mpintH = crypto.Sha256(manualMpint.AsSlice())
+		t.Assert(!crypto.ConstantTimeEq(gotH.AsSlice(), mpintH.AsSlice()), "string(K) must differ from mpint(K)")
+
+		// Golden RFC 4253 §7.2 key derivation using string(K).
+		let kdfIn = List[U8].WithCapacity(128)
+		AppendU32BE(kdfIn, 32u32)
+		kdfIn.AppendSlice(k.AsSlice())
+		kdfIn.AppendSlice(wantH.AsSlice())
+		kdfIn.Push(b'C')
+		kdfIn.AppendSlice(wantH.AsSlice())
+		let wantKeyC = crypto.Sha256(kdfIn.AsSlice())
+		let gotKeyC = DeriveHybridKeyMaterial(k, wantH, b'C', wantH, 32)
+		t.Assert(crypto.ConstantTimeEq(gotKeyC.AsSlice(), wantKeyC.AsSlice()), "KDF must encode K as SSH string")
+
+		let mpintKeyC = DeriveKeyMaterial(k, wantH, b'C', wantH, 32)
+		t.Assert(
+			!crypto.ConstantTimeEq(gotKeyC.AsSlice(), mpintKeyC.AsSlice()),
+			"hybrid KDF must differ from mpint KDF",
+		)
+	}
+}
+
+fun ExerciseHybridRoundTripAndRekey(t: ^testing.Test, suite: CipherSuite) {
+	let ciphers: List[CipherSuite] = [suite]
+	let ck = MustOk(BuildClientKexInit(ciphers.AsSlice()))
+	let sk = MustOk(BuildServerKexInit(ciphers.AsSlice(), true))
+	let algs = MustOk(NegotiateKex(ck, sk))
+	t.Equal(algs.kexAlg, KEX_ALG_MLKEM768_X25519)
+	let ckBytes = EncodeKexInit(ck)
+	let skBytes = EncodeKexInit(sk)
+	let hostSeed = PqSeed(42u8)
+	let hostPub = crypto.Ed25519PublicKey(hostSeed)
+	var kh = KnownHosts.Empty()
+	kh.AddEd25519("pq.test", 22u16, hostPub)
+
+	var eph = MustOk(EphemeralMlKem768X25519.Generate())
+	defer {
+		eph.Zeroize()
+	}
+	let srvRes = MustOk(CompleteServerHybridKex(
+		hostSeed,
+		algs,
+		DEFAULT_CLIENT_BANNER,
+		"SSH-2.0-LinServer_0.3",
+		ckBytes.AsSlice(),
+		skBytes.AsSlice(),
+		eph.ClientInitBytes(),
+		.None,
+	))
+	let reply = MustOk(DecodeKexHybridReply(srvRes.replyPacket.AsSlice()))
+	let cliKeys = MustOk(CompleteClientHybridKex(
+		"pq.test",
+		22u16,
+		kh,
+		algs,
+		DEFAULT_CLIENT_BANNER,
+		"SSH-2.0-LinServer_0.3",
+		ckBytes.AsSlice(),
+		skBytes.AsSlice(),
+		eph,
+		reply,
+		.None,
+	))
+	t.Assert(crypto.ConstantTimeEq(cliKeys.sessionId.AsSlice(), srvRes.keys.sessionId.AsSlice()))
+	t.Assert(crypto.ConstantTimeEq(cliKeys.exchangeHash.AsSlice(), srvRes.keys.exchangeHash.AsSlice()))
+
+	// Verify bidirectional AEAD transport encryption works with derived keys.
+	var cliTx = SshTransport.New()
+	var srvRx = SshTransport.New()
+	var srvTx = SshTransport.New()
+	var cliRx = SshTransport.New()
+	cliTx.ActivateSendCipher(cliKeys.c2s)
+	srvRx.ActivateRecvCipher(srvRes.keys.c2s)
+	srvTx.ActivateSendCipher(srvRes.keys.s2c)
+	cliRx.ActivateRecvCipher(cliKeys.s2c)
+	defer {
+		cliTx.Zeroize()
+		srvRx.Zeroize()
+		srvTx.Zeroize()
+		cliRx.Zeroize()
+	}
+	let msg: Slice[U8] = [SSH_MSG_IGNORE, b'p', b'q', b'-', b'o', b'k']
+	let w1 = MustOk(cliTx.EncodePacket(msg))
+	t.Assert(crypto.ConstantTimeEq(MustOk(srvRx.DecodePacket(w1.AsSlice())).AsSlice(), msg))
+	let w2 = MustOk(srvTx.EncodePacket(msg))
+	t.Assert(crypto.ConstantTimeEq(MustOk(cliRx.DecodePacket(w2.AsSlice())).AsSlice(), msg))
+
+	// Rekey preserves original sessionId while rotating exchangeHash.
+	var eph2 = MustOk(EphemeralMlKem768X25519.Generate())
+	defer {
+		eph2.Zeroize()
+	}
+	var srvRekey = MustOk(CompleteServerHybridKex(
+		hostSeed,
+		algs,
+		DEFAULT_CLIENT_BANNER,
+		"SSH-2.0-LinServer_0.3",
+		ckBytes.AsSlice(),
+		skBytes.AsSlice(),
+		eph2.ClientInitBytes(),
+		.Some(cliKeys.sessionId),
+	))
+	let reply2 = MustOk(DecodeKexHybridReply(srvRekey.replyPacket.AsSlice()))
+	var cliRekey = MustOk(CompleteClientHybridKex(
+		"pq.test",
+		22u16,
+		kh,
+		algs,
+		DEFAULT_CLIENT_BANNER,
+		"SSH-2.0-LinServer_0.3",
+		ckBytes.AsSlice(),
+		skBytes.AsSlice(),
+		eph2,
+		reply2,
+		.Some(cliKeys.sessionId),
+	))
+	t.Assert(crypto.ConstantTimeEq(cliRekey.sessionId.AsSlice(), cliKeys.sessionId.AsSlice()))
+	t.Assert(!crypto.ConstantTimeEq(cliRekey.exchangeHash.AsSlice(), cliKeys.exchangeHash.AsSlice()))
+	cliRekey.Zeroize()
+	srvRekey.Zeroize()
+}
+
+@Test
+fun TestPqSansIoRoundTripAndRekey(t: ^testing.Test) {
+	ExerciseHybridRoundTripAndRekey(t, .Aes256Gcm)
+	ExerciseHybridRoundTripAndRekey(t, .ChaCha20Poly1305)
+}
+
+@Test
+fun TestPqAdversarialTamperAndInvalidKeys(t: ^testing.Test) {
+	let ciphers: List[CipherSuite] = [.Aes256Gcm]
+	let ck = MustOk(BuildClientKexInit(ciphers.AsSlice()))
+	let sk = MustOk(BuildServerKexInit(ciphers.AsSlice(), true))
+	let algs = MustOk(NegotiateKex(ck, sk))
+	let ckBytes = EncodeKexInit(ck)
+	let skBytes = EncodeKexInit(sk)
+	let hostSeed = PqSeed(77u8)
+	let hostPub = crypto.Ed25519PublicKey(hostSeed)
+	var kh = KnownHosts.Empty()
+	kh.AddEd25519("pq-adv.test", 22u16, hostPub)
+
+	var eph = MustOk(EphemeralMlKem768X25519.Generate())
+	defer {
+		eph.Zeroize()
+	}
+	var srvRes = MustOk(CompleteServerHybridKex(
+		hostSeed,
+		algs,
+		DEFAULT_CLIENT_BANNER,
+		"SSH-2.0-LinServer_0.3",
+		ckBytes.AsSlice(),
+		skBytes.AsSlice(),
+		eph.ClientInitBytes(),
+		.None,
+	))
+	srvRes.Zeroize()
+
+	// 1. Unknown host rejected fail-closed.
+	let goodReply = MustOk(DecodeKexHybridReply(srvRes.replyPacket.AsSlice()))
+	match CompleteClientHybridKex(
+		"pq-adv.test",
+		22u16,
+		KnownHosts.Empty(),
+		algs,
+		DEFAULT_CLIENT_BANNER,
+		"SSH-2.0-LinServer_0.3",
+		ckBytes.AsSlice(),
+		skBytes.AsSlice(),
+		eph,
+		goodReply,
+		.None,
+	) {
+		.Ok(_) => t.Fail("unknown host must fail-closed")
+		.Err(e) => ExpectSshErrKind(t, e, .HostKeyUnknown, "PQ unknown host")
+	}
+
+	// 2. Flip 1 bit in ML-KEM ciphertext -> implicit rejection alters K -> signature fails!
+	let badKemReply = MustOk(DecodeKexHybridReply(srvRes.replyPacket.AsSlice()))
+	badKemReply.serverReply[0] = badKemReply.serverReply[0] ^ 0x01u8
+	match CompleteClientHybridKex(
+		"pq-adv.test",
+		22u16,
+		kh,
+		algs,
+		DEFAULT_CLIENT_BANNER,
+		"SSH-2.0-LinServer_0.3",
+		ckBytes.AsSlice(),
+		skBytes.AsSlice(),
+		eph,
+		badKemReply,
+		.None,
+	) {
+		.Ok(_) => t.Fail("tampered ML-KEM ciphertext must fail-closed")
+		.Err(e) => ExpectSshErrKind(t, e, .KexFailed, "tampered ML-KEM ct")
+	}
+
+	// 3. Flip 1 bit in X25519 server pubkey -> signature fails!
+	let badXReply = MustOk(DecodeKexHybridReply(srvRes.replyPacket.AsSlice()))
+	badXReply.serverReply[1100] = badXReply.serverReply[1100] ^ 0x80u8
+	match CompleteClientHybridKex(
+		"pq-adv.test",
+		22u16,
+		kh,
+		algs,
+		DEFAULT_CLIENT_BANNER,
+		"SSH-2.0-LinServer_0.3",
+		ckBytes.AsSlice(),
+		skBytes.AsSlice(),
+		eph,
+		badXReply,
+		.None,
+	) {
+		.Ok(_) => t.Fail("tampered X25519 pubkey must fail-closed")
+		.Err(e) => ExpectSshErrKind(t, e, .KexFailed, "tampered X25519 pub")
+	}
+
+	// 4. All-zero low-order X25519 server pubkey -> rejected!
+	let zeroXReply = MustOk(DecodeKexHybridReply(srvRes.replyPacket.AsSlice()))
+	var zi: I64 = 1088
+	for zi < 1120 {
+		zeroXReply.serverReply[zi] = 0u8
+		zi += 1
+	}
+	match CompleteClientHybridKex(
+		"pq-adv.test",
+		22u16,
+		kh,
+		algs,
+		DEFAULT_CLIENT_BANNER,
+		"SSH-2.0-LinServer_0.3",
+		ckBytes.AsSlice(),
+		skBytes.AsSlice(),
+		eph,
+		zeroXReply,
+		.None,
+	) {
+		.Ok(_) => t.Fail("all-zero X25519 share must fail-closed")
+		.Err(e) => ExpectSshErrKind(t, e, .KexFailed, "zero X25519 share")
+	}
+
+	// 5. Server rejects invalid ML-KEM-768 encapsulation key (coefficients >= q=3329).
+	let badEk = List[U8].WithCapacity(MLKEM768_X25519_CLIENT_INIT_BYTES)
+	var bi: I64 = 0
+	for bi < MLKEM768_X25519_CLIENT_INIT_BYTES {
+		badEk.Push(0xFFu8)
+		bi += 1
+	}
+	match CompleteServerHybridKex(
+		hostSeed,
+		algs,
+		DEFAULT_CLIENT_BANNER,
+		"SSH-2.0-LinServer_0.3",
+		ckBytes.AsSlice(),
+		skBytes.AsSlice(),
+		badEk.AsSlice(),
+		.None,
+	) {
+		.Ok(_) => t.Fail("invalid ML-KEM modulus ek must fail-closed")
+		.Err(e) => ExpectSshErrKind(t, e, .KexFailed, "invalid ML-KEM ek")
+	}
+
+	// 6. ComputeHybridSharedSecret rejects wrong length.
+	let badSs = List[U8].WithCapacity(63)
+	match ComputeHybridSharedSecret(badSs.AsSlice()) {
+		.Ok(_) => t.Fail("must reject non-64B combined shared secret")
+		.Err(e) => ExpectSshErrKind(t, e, .KexFailed, "bad combined ss len")
+	}
+}

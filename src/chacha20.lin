@@ -1,0 +1,426 @@
+//! OpenSSH `PROTOCOL.chacha20poly1305` DJB ChaCha20 keystream primitives
+//! (64-bit LE counter + 64-bit nonce, 4-way `core.simd.U32x4` constant-time ARX).
+
+import core.bits
+import core.mem
+import core.simd
+
+const CHACHA_C0: U32 = 0x61707865u32
+const CHACHA_C1: U32 = 0x3320646eu32
+const CHACHA_C2: U32 = 0x79622d32u32
+const CHACHA_C3: U32 = 0x6b206574u32
+
+@Inline
+@NoGC
+fun Rotl32(x: U32, k: U32) -> U32 {
+	(x << k) | (x >> (32u32 - k))
+}
+
+@Inline
+@NoGC
+fun ReadU32LEUnchecked(data: Slice[U8], off: I64) -> U32 {
+	(data[off] as U32) | ((data[off + 1] as U32) << 8u32) | ((data[off + 2] as U32) << 16u32) |
+		((data[off + 3] as U32) << 24u32)
+}
+
+/// Computes one 64-byte DJB/OpenSSH ChaCha20 block (64-bit LE counter + 64-bit nonce).
+@NoGC
+fun OpenSshChaCha20Block(key: Array[U32, 8], ctrLo: U32, ctrHi: U32, nonce0: U32, nonce1: U32) -> Array[U32, 16] {
+	var x0 = CHACHA_C0
+	var x1 = CHACHA_C1
+	var x2 = CHACHA_C2
+	var x3 = CHACHA_C3
+	var x4 = key[0]
+	var x5 = key[1]
+	var x6 = key[2]
+	var x7 = key[3]
+	var x8 = key[4]
+	var x9 = key[5]
+	var x10 = key[6]
+	var x11 = key[7]
+	var x12 = ctrLo
+	var x13 = ctrHi
+	var x14 = nonce0
+	var x15 = nonce1
+
+	var r: I64 = 0
+	for r < 10 {
+		// Column rounds
+		x0 += x4
+		x12 = Rotl32(x12 ^ x0, 16u32)
+		x8 += x12
+		x4 = Rotl32(x4 ^ x8, 12u32)
+		x0 += x4
+		x12 = Rotl32(x12 ^ x0, 8u32)
+		x8 += x12
+		x4 = Rotl32(x4 ^ x8, 7u32)
+
+		x1 += x5
+		x13 = Rotl32(x13 ^ x1, 16u32)
+		x9 += x13
+		x5 = Rotl32(x5 ^ x9, 12u32)
+		x1 += x5
+		x13 = Rotl32(x13 ^ x1, 8u32)
+		x9 += x13
+		x5 = Rotl32(x5 ^ x9, 7u32)
+
+		x2 += x6
+		x14 = Rotl32(x14 ^ x2, 16u32)
+		x10 += x14
+		x6 = Rotl32(x6 ^ x10, 12u32)
+		x2 += x6
+		x14 = Rotl32(x14 ^ x2, 8u32)
+		x10 += x14
+		x6 = Rotl32(x6 ^ x10, 7u32)
+
+		x3 += x7
+		x15 = Rotl32(x15 ^ x3, 16u32)
+		x11 += x15
+		x7 = Rotl32(x7 ^ x11, 12u32)
+		x3 += x7
+		x15 = Rotl32(x15 ^ x3, 8u32)
+		x11 += x15
+		x7 = Rotl32(x7 ^ x11, 7u32)
+
+		// Diagonal rounds
+		x0 += x5
+		x15 = Rotl32(x15 ^ x0, 16u32)
+		x10 += x15
+		x5 = Rotl32(x5 ^ x10, 12u32)
+		x0 += x5
+		x15 = Rotl32(x15 ^ x0, 8u32)
+		x10 += x15
+		x5 = Rotl32(x5 ^ x10, 7u32)
+
+		x1 += x6
+		x12 = Rotl32(x12 ^ x1, 16u32)
+		x11 += x12
+		x6 = Rotl32(x6 ^ x11, 12u32)
+		x1 += x6
+		x12 = Rotl32(x12 ^ x1, 8u32)
+		x11 += x12
+		x6 = Rotl32(x6 ^ x11, 7u32)
+
+		x2 += x7
+		x13 = Rotl32(x13 ^ x2, 16u32)
+		x8 += x13
+		x7 = Rotl32(x7 ^ x8, 12u32)
+		x2 += x7
+		x13 = Rotl32(x13 ^ x2, 8u32)
+		x8 += x13
+		x7 = Rotl32(x7 ^ x8, 7u32)
+
+		x3 += x4
+		x14 = Rotl32(x14 ^ x3, 16u32)
+		x9 += x14
+		x4 = Rotl32(x4 ^ x9, 12u32)
+		x3 += x4
+		x14 = Rotl32(x14 ^ x3, 8u32)
+		x9 += x14
+		x4 = Rotl32(x4 ^ x9, 7u32)
+
+		r += 1
+	}
+
+	[
+		x0 + CHACHA_C0, x1 + CHACHA_C1, x2 + CHACHA_C2, x3 + CHACHA_C3, x4 + key[0], x5 + key[1],
+		x6 + key[2], x7 + key[3], x8 + key[4], x9 + key[5], x10 + key[6], x11 + key[7], x12 + ctrLo,
+		x13 + ctrHi, x14 + nonce0, x15 + nonce1,
+	]
+}
+
+/// Converts a 64-bit SSH packet sequence number into OpenSSH DJB ChaCha20 nonce words.
+fun SeqnoToNonceWords(seqno: U64) -> Array[U32, 2] {
+	// OpenSSH encodes seqno as 8-byte big-endian, then loads as two LE U32 words.
+	let hiBe = ((seqno >> 32u64) & 0xFFFFFFFFu64) as U32
+	let loBe = (seqno & 0xFFFFFFFFu64) as U32
+	[bits.SwapBytes32(hiBe), bits.SwapBytes32(loBe)]
+}
+
+@Inline
+@NoGC
+// SAFETY: caller guarantees `src` and `dst` each have at least `wordByteOff + 208` valid bytes.
+unsafe fun TransposeAndXor4(
+	a: simd.U32x4,
+	b: simd.U32x4,
+	c: simd.U32x4,
+	d: simd.U32x4,
+	src: *U8,
+	dst: *U8,
+	wordByteOff: I64,
+) {
+	let t0 = a.ZipLo(c)
+	let t1 = a.ZipHi(c)
+	let t2 = b.ZipLo(d)
+	let t3 = b.ZipHi(d)
+	// SAFETY: `s0..s0+208` and `d0..d0+208` lie strictly within caller-pinned 256-byte chunks.
+	unsafe {
+		let s0 = src + wordByteOff
+		let d0 = dst + wordByteOff
+		(simd.U32x4.Load(s0 as *U32) ^ t0.ZipLo(t2)).Store(d0 as *U32)
+		(simd.U32x4.Load((s0 + 64) as *U32) ^ t0.ZipHi(t2)).Store((d0 + 64) as *U32)
+		(simd.U32x4.Load((s0 + 128) as *U32) ^ t1.ZipLo(t3)).Store((d0 + 128) as *U32)
+		(simd.U32x4.Load((s0 + 192) as *U32) ^ t1.ZipHi(t3)).Store((d0 + 192) as *U32)
+	}
+}
+
+/// Processes `blocks4 * 256` bytes (4 OpenSSH ChaCha20 blocks per iteration) using 128-bit
+/// `core.simd.U32x4` ARX rounds (pure constant-time, zero secret-indexed lookup tables).
+@NoGC
+// SAFETY: caller pins `spBase` and `dpBase` with at least `blocks4 * 256` valid bytes.
+unsafe fun OpenSshChaCha20Xor4xSimd(
+	key: Array[U32, 8],
+	nw0: U32,
+	nw1: U32,
+	startCounter: U32,
+	spBase: *U8,
+	dpBase: *U8,
+	blocks4: I64,
+) {
+	let k0 = key[0]
+	let k1 = key[1]
+	let k2 = key[2]
+	let k3 = key[3]
+	let k4 = key[4]
+	let k5 = key[5]
+	let k6 = key[6]
+	let k7 = key[7]
+
+	var ctr = startCounter
+	var off: I64 = 0
+	var bi: I64 = 0
+	for bi < blocks4 {
+		let vCtr = simd.U32x4.New(ctr, ctr + 1u32, ctr + 2u32, ctr + 3u32)
+		var x0 = simd.U32x4.Splat(CHACHA_C0)
+		var x1 = simd.U32x4.Splat(CHACHA_C1)
+		var x2 = simd.U32x4.Splat(CHACHA_C2)
+		var x3 = simd.U32x4.Splat(CHACHA_C3)
+		var x4 = simd.U32x4.Splat(k0)
+		var x5 = simd.U32x4.Splat(k1)
+		var x6 = simd.U32x4.Splat(k2)
+		var x7 = simd.U32x4.Splat(k3)
+		var x8 = simd.U32x4.Splat(k4)
+		var x9 = simd.U32x4.Splat(k5)
+		var x10 = simd.U32x4.Splat(k6)
+		var x11 = simd.U32x4.Splat(k7)
+		var x12 = vCtr
+		var x13 = simd.U32x4.Zero()
+		var x14 = simd.U32x4.Splat(nw0)
+		var x15 = simd.U32x4.Splat(nw1)
+
+		var r: I64 = 0
+		for r < 10 {
+			// Column rounds
+			x0 = x0 + x4
+			x1 = x1 + x5
+			x2 = x2 + x6
+			x3 = x3 + x7
+			x12 = (x12 ^ x0).Rotl(16i32)
+			x13 = (x13 ^ x1).Rotl(16i32)
+			x14 = (x14 ^ x2).Rotl(16i32)
+			x15 = (x15 ^ x3).Rotl(16i32)
+			x8 = x8 + x12
+			x9 = x9 + x13
+			x10 = x10 + x14
+			x11 = x11 + x15
+			x4 = (x4 ^ x8).Rotl(12i32)
+			x5 = (x5 ^ x9).Rotl(12i32)
+			x6 = (x6 ^ x10).Rotl(12i32)
+			x7 = (x7 ^ x11).Rotl(12i32)
+			x0 = x0 + x4
+			x1 = x1 + x5
+			x2 = x2 + x6
+			x3 = x3 + x7
+			x12 = (x12 ^ x0).Rotl(8i32)
+			x13 = (x13 ^ x1).Rotl(8i32)
+			x14 = (x14 ^ x2).Rotl(8i32)
+			x15 = (x15 ^ x3).Rotl(8i32)
+			x8 = x8 + x12
+			x9 = x9 + x13
+			x10 = x10 + x14
+			x11 = x11 + x15
+			x4 = (x4 ^ x8).Rotl(7i32)
+			x5 = (x5 ^ x9).Rotl(7i32)
+			x6 = (x6 ^ x10).Rotl(7i32)
+			x7 = (x7 ^ x11).Rotl(7i32)
+
+			// Diagonal rounds
+			x0 = x0 + x5
+			x1 = x1 + x6
+			x2 = x2 + x7
+			x3 = x3 + x4
+			x15 = (x15 ^ x0).Rotl(16i32)
+			x12 = (x12 ^ x1).Rotl(16i32)
+			x13 = (x13 ^ x2).Rotl(16i32)
+			x14 = (x14 ^ x3).Rotl(16i32)
+			x10 = x10 + x15
+			x11 = x11 + x12
+			x8 = x8 + x13
+			x9 = x9 + x14
+			x5 = (x5 ^ x10).Rotl(12i32)
+			x6 = (x6 ^ x11).Rotl(12i32)
+			x7 = (x7 ^ x8).Rotl(12i32)
+			x4 = (x4 ^ x9).Rotl(12i32)
+			x0 = x0 + x5
+			x1 = x1 + x6
+			x2 = x2 + x7
+			x3 = x3 + x4
+			x15 = (x15 ^ x0).Rotl(8i32)
+			x12 = (x12 ^ x1).Rotl(8i32)
+			x13 = (x13 ^ x2).Rotl(8i32)
+			x14 = (x14 ^ x3).Rotl(8i32)
+			x10 = x10 + x15
+			x11 = x11 + x12
+			x8 = x8 + x13
+			x9 = x9 + x14
+			x5 = (x5 ^ x10).Rotl(7i32)
+			x6 = (x6 ^ x11).Rotl(7i32)
+			x7 = (x7 ^ x8).Rotl(7i32)
+			x4 = (x4 ^ x9).Rotl(7i32)
+
+			r += 1
+		}
+
+		// SAFETY: `off + 256 <= blocks4 * 256` within pinned `spBase` and `dpBase`.
+		unsafe {
+			let sp = spBase + off
+			let dp = dpBase + off
+			TransposeAndXor4(
+				x0 + simd.U32x4.Splat(CHACHA_C0),
+				x1 + simd.U32x4.Splat(CHACHA_C1),
+				x2 + simd.U32x4.Splat(CHACHA_C2),
+				x3 + simd.U32x4.Splat(CHACHA_C3),
+				sp,
+				dp,
+				0,
+			)
+			TransposeAndXor4(
+				x4 + simd.U32x4.Splat(k0),
+				x5 + simd.U32x4.Splat(k1),
+				x6 + simd.U32x4.Splat(k2),
+				x7 + simd.U32x4.Splat(k3),
+				sp,
+				dp,
+				16,
+			)
+			TransposeAndXor4(
+				x8 + simd.U32x4.Splat(k4),
+				x9 + simd.U32x4.Splat(k5),
+				x10 + simd.U32x4.Splat(k6),
+				x11 + simd.U32x4.Splat(k7),
+				sp,
+				dp,
+				32,
+			)
+			TransposeAndXor4(x12 + vCtr, x13, x14 + simd.U32x4.Splat(nw0), x15 + simd.U32x4.Splat(nw1), sp, dp, 48)
+		}
+		off += 256
+		ctr += 4u32
+		bi += 1
+	}
+}
+
+@NoGC
+// SAFETY: caller pins `spBase` and `dpBase` with at least `blocks * 64` valid bytes.
+unsafe fun OpenSshChaCha20XorBlocks(
+	key: Array[U32, 8],
+	nw0: U32,
+	nw1: U32,
+	startCounter: U32,
+	spBase: *U8,
+	dpBase: *U8,
+	blocks: I64,
+) {
+	var ctr = startCounter
+	var b: I64 = 0
+	var off: I64 = 0
+	var blk: Array[U32, 16] = Array.Zero()
+	for b < blocks {
+		blk = OpenSshChaCha20Block(key, ctr, 0u32, nw0, nw1)
+		// SAFETY: `off + 64 <= blocks * 64` within caller-pinned buffers.
+		unsafe {
+			let sp = spBase + off
+			let dp = dpBase + off
+			var w: I64 = 0
+			for w < 16 {
+				let sw = mem.ReadUnaligned[U32]((sp + w * 4) as *U32)
+				mem.WriteUnaligned[U32]((dp + w * 4) as *U32, sw ^ blk[w])
+				w += 1
+			}
+		}
+		off += 64
+		ctr += 1u32
+		b += 1
+	}
+	ZeroizeU32Array16(var blk)
+}
+
+/// XORs `src` into `dst` using OpenSSH ChaCha20 starting at `startCounter`.
+fun OpenSshChaCha20Xor(key: Array[U32, 8], seqno: U64, startCounter: U32, src: Slice[U8], dst: Slice[U8]) {
+	let n = src.Len()
+	let nw = SeqnoToNonceWords(seqno)
+	var ctr = startCounter
+	var off: I64 = 0
+	let blocks4 = n / 256
+	let remBlocks = (n - blocks4 * 256) / 64
+	if blocks4 > 0 || remBlocks > 0 {
+		// SAFETY: `blocks4 * 256 + remBlocks * 64 <= n == src.Len() == dst.Len()`.
+		fixed (src, dst) {
+			if blocks4 > 0 {
+				unsafe OpenSshChaCha20Xor4xSimd(key, nw[0], nw[1], ctr, src.AsPtr(), dst.AsPtr(), blocks4)
+				off = blocks4 * 256
+				ctr += (blocks4 * 4) as U32
+			}
+			if remBlocks > 0 {
+				// SAFETY: `off + remBlocks * 64 <= n == src.Len() == dst.Len()` within pinned `src` and `dst`.
+				unsafe OpenSshChaCha20XorBlocks(key, nw[0], nw[1], ctr, src.AsPtr() + off, dst.AsPtr() + off, remBlocks)
+				off += remBlocks * 64
+				ctr += remBlocks as U32
+			}
+		}
+	}
+	if off < n {
+		var blk = OpenSshChaCha20Block(key, ctr, 0u32, nw[0], nw[1])
+		let rem = n - off
+		var i: I64 = 0
+		for i < rem {
+			let word = blk[i >> 2]
+			let ksByte = ((word >> (((i & 3) * 8) as U32)) & 0xFFu32) as U8
+			dst[off + i] = src[off + i] ^ ksByte
+			i += 1
+		}
+		ZeroizeU32Array16(var blk)
+	}
+}
+
+@NoGC
+fun ZeroizeU32Array8(var a: Array[U32, 8]) {
+	let s = a.AsSlice()
+	// SAFETY: `s` backs `Array[U32, 8]` (32 contiguous bytes) and is pinned for volatile zeroization.
+	unsafe {
+		fixed (s) {
+			let p = s.AsPtr() as *U8
+			var i: I64 = 0
+			for i < 32 {
+				mem.VolatileWrite[U8](p + i, 0u8)
+				i += 1
+			}
+		}
+	}
+}
+
+@NoGC
+fun ZeroizeU32Array16(var a: Array[U32, 16]) {
+	let s = a.AsSlice()
+	// SAFETY: `s` backs `Array[U32, 16]` (64 contiguous bytes) and is pinned for volatile zeroization.
+	unsafe {
+		fixed (s) {
+			let p = s.AsPtr() as *U8
+			var i: I64 = 0
+			for i < 64 {
+				mem.VolatileWrite[U8](p + i, 0u8)
+				i += 1
+			}
+		}
+	}
+}

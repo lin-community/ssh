@@ -1,0 +1,558 @@
+//! End-to-end loopback TCP and concurrency tests for RFC 10042 `mlkem768x25519-sha256`
+//! hybrid post-quantum KEX (including strict-KEX, classical fallback, PQ-only rejection,
+//! in-flight MITM ciphertext tampering, and 8-way concurrent mixed handshakes).
+
+@file:When(BuildTarget.IS_TEST && BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+
+import std.crypto
+import std.net
+import std.testing
+
+struct PqMockServerConfig {
+	hostSeed: Array[U8, 32]
+	cipher: CipherSuite
+	expectedUser: String
+	expectedPassword: String
+	allowPq: Bool = true
+	enableStrictKex: Bool = true
+	tamperReplyCiphertext: Bool = false
+}
+
+struct PqMockConn {
+	stream: net.TcpStream
+	transport: SshTransport
+	recvBuf: List[U8]
+	recvPos: I64
+}
+
+def PqMockConn {
+	fun New(stream: net.TcpStream) -> PqMockConn {
+		PqMockConn{
+			stream: stream
+			transport: SshTransport.New()
+			recvBuf: List[U8].WithCapacity(8192)
+			recvPos: 0
+		}
+	}
+
+	fun WriteAll(var self, data: Slice[U8]) -> Bool {
+		var off: I64 = 0
+		for off < data.Len() {
+			match self.stream.Write(data[off..data.Len()]) {
+				.Ok(k) => {
+					if k <= 0 {
+						return false
+					}
+					off += k
+				}
+				.Err(_) => return false
+			}
+		}
+		true
+	}
+
+	fun Fill(var self, minAvail: I64) -> Bool {
+		if self.recvPos > 0 && self.recvPos == self.recvBuf.Len() {
+			self.recvBuf.Clear()
+			self.recvPos = 0
+		}
+		for self.recvBuf.Len() - self.recvPos < minAvail {
+			let chunk = List[U8].WithCapacity(4096)
+			match self.stream.Read(chunk, 4096) {
+				.Ok(k) => {
+					if k <= 0 {
+						return false
+					}
+					self.recvBuf.AppendSlice(chunk.AsSlice()[0..k])
+				}
+				.Err(_) => return false
+			}
+		}
+		true
+	}
+
+	fun ReadBanner(var self) -> ?String {
+		var lineEnd: I64 = -1
+		for lineEnd < 0 {
+			var i = self.recvPos
+			for i < self.recvBuf.Len() {
+				if self.recvBuf[i] == b'\n' {
+					lineEnd = i
+					break
+				}
+				i += 1
+			}
+			if lineEnd < 0 {
+				if !self.Fill(self.recvBuf.Len() - self.recvPos + 1) {
+					return .None
+				}
+			}
+		}
+		var end = lineEnd
+		if end > self.recvPos && self.recvBuf[end - 1] == b'\r' {
+			end -= 1
+		}
+		let line = String.FromBytes(self.recvBuf.AsSlice()[self.recvPos..end])
+		self.recvPos = lineEnd + 1
+		.Some(line)
+	}
+
+	fun SendPacket(var self, payload: Slice[U8]) -> Bool {
+		match self.transport.EncodePacket(payload) {
+			.Ok(wire) => self.WriteAll(wire.AsSlice())
+			.Err(_) => false
+		}
+	}
+
+	fun RecvPacket(var self) -> ?List[U8] {
+		if !self.Fill(4) {
+			return .None
+		}
+		let hdr = self.recvBuf.AsSlice()[self.recvPos..self.recvPos + 4]
+		let frameLen = match self.transport.PeekWireFrameLength(hdr) {
+			.Ok(n) => n
+			.Err(_) => return .None
+		}
+		if !self.Fill(frameLen) {
+			return .None
+		}
+		let frame = self.recvBuf.AsSlice()[self.recvPos..self.recvPos + frameLen]
+		let payload = match self.transport.DecodePacket(frame) {
+			.Ok(p) => p
+			.Err(_) => return .None
+		}
+		self.recvPos += frameLen
+		.Some(payload)
+	}
+}
+
+fun RunPqMockSshServerOnce(listener: net.TcpListener, cfg: PqMockServerConfig) {
+	let stream = match listener.Accept() {
+		.Ok(s) => s
+		.Err(_) => return
+	}
+	var conn = PqMockConn.New(stream)
+	defer {
+		conn.transport.Zeroize()
+		conn.stream.Close()
+	}
+
+	let serverBanner = "SSH-2.0-LinPqMock_0.3"
+	if !conn.WriteAll((serverBanner + "\r\n").Bytes()) {
+		return
+	}
+	let clientBanner = match conn.ReadBanner() {
+		.Some(b) => b
+		.None => return
+	}
+
+	let ciphers: List[CipherSuite] = [cfg.cipher]
+	let serverKex = if cfg.allowPq {
+		match BuildServerKexInit(ciphers.AsSlice(), cfg.enableStrictKex) {
+			.Ok(k) => k
+			.Err(_) => return
+		}
+	} else {
+		match BuildDefaultKexInit(ciphers.AsSlice()) {
+			.Ok(k) => k
+			.Err(_) => return
+		}
+	}
+	let serverKexPayload = EncodeKexInit(serverKex)
+	if !conn.SendPacket(serverKexPayload.AsSlice()) {
+		return
+	}
+	let clientKexPayload = match conn.RecvPacket() {
+		.Some(p) => p
+		.None => return
+	}
+	let clientKex = match DecodeKexInit(clientKexPayload.AsSlice()) {
+		.Ok(k) => k
+		.Err(_) => return
+	}
+	if cfg.allowPq && cfg.enableStrictKex && HasStrictKexClient(clientKex) {
+		conn.transport.SetStrictKex(true)
+	}
+	let algs = match NegotiateKex(clientKex, serverKex) {
+		.Ok(a) => a
+		.Err(_) => return
+	}
+
+	let kexInitMsg = match conn.RecvPacket() {
+		.Some(p) => p
+		.None => return
+	}
+	var srvC2s = SshAead.None()
+	var srvS2c = SshAead.None()
+
+	if IsHybridPqKex(algs.kexAlg) {
+		let cInit = match DecodeKexHybridInit(kexInitMsg.AsSlice()) {
+			.Ok(c) => c
+			.Err(_) => return
+		}
+		var res = match CompleteServerHybridKex(
+			cfg.hostSeed,
+			algs,
+			clientBanner,
+			serverBanner,
+			clientKexPayload.AsSlice(),
+			serverKexPayload.AsSlice(),
+			cInit.AsSlice(),
+			.None,
+		) {
+			.Ok(r) => r
+			.Err(_) => return
+		}
+		let replyPkt = res.replyPacket
+		if cfg.tamperReplyCiphertext {
+			// Flip a byte inside S_REPLY ML-KEM ciphertext region (after msgType + hkLen + hk + sReplyLen).
+			var rdr = WireReader.New(replyPkt.AsSlice())
+			_ = rdr.ReadU8()
+			_ = rdr.ReadBytes(4096)
+			let sReplyOff = rdr.Pos() + 4
+			if sReplyOff < replyPkt.Len() {
+				replyPkt[sReplyOff] = replyPkt[sReplyOff] ^ 0x01u8
+			}
+		}
+		if !conn.SendPacket(replyPkt.AsSlice()) {
+			res.Zeroize()
+			return
+		}
+		srvC2s = res.keys.c2s
+		srvS2c = res.keys.s2c
+	} else {
+		let clientPub = match DecodeKexEcdhInit(kexInitMsg.AsSlice()) {
+			.Ok(pk) => pk
+			.Err(_) => return
+		}
+		var srvEph = match EphemeralX25519.Generate() {
+			.Ok(e) => e
+			.Err(_) => return
+		}
+		defer {
+			srvEph.Zeroize()
+		}
+		let shared = match crypto.X25519(srvEph.scalar, clientPub) {
+			.Ok(k) => k
+			.Err(_) => return
+		}
+		defer {
+			crypto.Zeroize(shared.AsSlice())
+		}
+		let hostPub = crypto.Ed25519PublicKey(cfg.hostSeed)
+		let hostBlob = EncodeEd25519HostKeyBlob(hostPub)
+		let exchangeHash = ComputeExchangeHash(
+			clientBanner,
+			serverBanner,
+			clientKexPayload.AsSlice(),
+			serverKexPayload.AsSlice(),
+			hostBlob.AsSlice(),
+			clientPub,
+			srvEph.publicKey,
+			shared,
+		)
+		let sig = crypto.Ed25519SignWithPublicKey(cfg.hostSeed, hostPub, exchangeHash.AsSlice())
+		let sigBlob = EncodeEd25519SignatureBlob(sig)
+		let reply = EncodeKexEcdhReply(hostBlob.AsSlice(), srvEph.publicKey, sigBlob.AsSlice())
+		if !conn.SendPacket(reply.AsSlice()) {
+			return
+		}
+		let ivC2s = DeriveKeyMaterial(shared, exchangeHash, b'A', exchangeHash, algs.cipherC2s.IvLen())
+		let ivS2c = DeriveKeyMaterial(shared, exchangeHash, b'B', exchangeHash, algs.cipherS2c.IvLen())
+		let keyC2s = DeriveKeyMaterial(shared, exchangeHash, b'C', exchangeHash, algs.cipherC2s.KeyLen())
+		let keyS2c = DeriveKeyMaterial(shared, exchangeHash, b'D', exchangeHash, algs.cipherS2c.KeyLen())
+		defer {
+			crypto.Zeroize(ivC2s.AsSlice())
+			crypto.Zeroize(ivS2c.AsSlice())
+			crypto.Zeroize(keyC2s.AsSlice())
+			crypto.Zeroize(keyS2c.AsSlice())
+		}
+		srvC2s = match SshAead.New(algs.cipherC2s, keyC2s.AsSlice(), ivC2s.AsSlice()) {
+			.Ok(c) => c
+			.Err(_) => return
+		}
+		srvS2c = match SshAead.New(algs.cipherS2c, keyS2c.AsSlice(), ivS2c.AsSlice()) {
+			.Ok(c) => c
+			.Err(_) => return
+		}
+	}
+
+	let nk: Slice[U8] = [SSH_MSG_NEWKEYS]
+	if !conn.SendPacket(nk) {
+		return
+	}
+	let cliNk = match conn.RecvPacket() {
+		.Some(p) => p
+		.None => return
+	}
+	if cliNk.Len() != 1 || cliNk[0] != SSH_MSG_NEWKEYS {
+		return
+	}
+	conn.transport.ActivateRecvCipher(srvC2s)
+	conn.transport.ActivateSendCipher(srvS2c)
+	conn.transport.MarkInitialKexDone()
+
+	// Accept ssh-userauth service and password auth.
+	let svcReq = match conn.RecvPacket() {
+		.Some(p) => p
+		.None => return
+	}
+	if svcReq.Len() == 0 || svcReq[0] != SSH_MSG_SERVICE_REQUEST {
+		return
+	}
+	if !conn.SendPacket(EncodeServiceAccept("ssh-userauth").AsSlice()) {
+		return
+	}
+	let authPkt = match conn.RecvPacket() {
+		.Some(p) => p
+		.None => return
+	}
+	var ar = WireReader.New(authPkt.AsSlice())
+	_ = MustOk(ar.ReadU8())
+	let user = MustOk(ar.ReadString(128))
+	_ = MustOk(ar.ReadString(64))
+	let method = MustOk(ar.ReadString(64))
+	var authed = false
+	if method == "password" && user == cfg.expectedUser {
+		_ = MustOk(ar.ReadBool())
+		let pw = MustOk(ar.ReadString(256))
+		if crypto.ConstantTimeEq(pw.Bytes(), cfg.expectedPassword.Bytes()) {
+			authed = true
+		}
+	}
+	if !authed {
+		let fail: Slice[U8] = [
+			SSH_MSG_USERAUTH_FAILURE, 0u8, 0u8, 0u8, 8u8, b'p', b'a', b's', b's', b'w', b'o', b'r',
+			b'd', 0u8,
+		]
+		_ = conn.SendPacket(fail)
+		return
+	}
+	let okPkt: Slice[U8] = [SSH_MSG_USERAUTH_SUCCESS]
+	if !conn.SendPacket(okPkt) {
+		return
+	}
+
+	// Serve a single exec channel.
+	var remoteChan = 0u32
+	for {
+		let pkt = match conn.RecvPacket() {
+			.Some(p) => p
+			.None => return
+		}
+		let mt = pkt[0]
+		if mt == SSH_MSG_CHANNEL_OPEN {
+			let openMsg = match DecodeChannelOpen(pkt.AsSlice()) {
+				.Ok(m) => m
+				.Err(_) => return
+			}
+			remoteChan = openMsg.senderChannel
+			let conf = EncodeChannelOpenConfirmation(remoteChan, remoteChan + 100u32, 1048576u32, 32768u32)
+			if !conn.SendPacket(conf.AsSlice()) {
+				return
+			}
+		} else if mt == SSH_MSG_CHANNEL_REQUEST {
+			var r = WireReader.New(pkt.AsSlice())
+			_ = MustOk(r.ReadU8())
+			_ = MustOk(r.ReadU32())
+			let reqType = MustOk(r.ReadString(64))
+			let wantReply = MustOk(r.ReadBool())
+			if reqType == "exec" {
+				let cmd = MustOk(r.ReadString(1024))
+				if wantReply {
+					_ = conn.SendPacket(EncodeChannelSuccess(remoteChan).AsSlice())
+				}
+				let out = algs.kexAlg + ":" + cmd
+				_ = conn.SendPacket(EncodeChannelData(remoteChan, out.Bytes()).AsSlice())
+				_ = conn.SendPacket(EncodeChannelExitStatus(remoteChan, 0u32).AsSlice())
+				_ = conn.SendPacket(EncodeChannelEof(remoteChan).AsSlice())
+				_ = conn.SendPacket(EncodeChannelClose(remoteChan).AsSlice())
+			}
+		} else if mt == SSH_MSG_CHANNEL_CLOSE {
+			return
+		}
+	}
+}
+
+struct StartedPqMock {
+	port: U16
+	task: Task[Unit]
+}
+
+fun StartPqMockServer(cfg: PqMockServerConfig) -> StartedPqMock {
+	let bindAddr = net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)
+	let listener = match net.TcpListener.Listen(bindAddr) {
+		.Ok(l) => l
+		.Err(e) => panic ("pq mock listen failed: " + e.ToString())
+	}
+	let port = listener.Port()
+	let srvTask = spawn {
+		RunPqMockSshServerOnce(listener, cfg)
+		var l = listener
+		l.Close()
+	}
+	StartedPqMock{ port: port; task: srvTask }
+}
+
+@Test
+fun TestPqLoopbackStrictKexFallbackMitmAndConcurrency(t: ^testing.Test) {
+	let hostSeed = PqSeed(91u8)
+	let hostPub = crypto.Ed25519PublicKey(hostSeed)
+
+	// 1. Both AEAD suites negotiate mlkem768x25519-sha256 with strict-KEX over live TCP.
+	let suites: List[CipherSuite] = [.Aes256Gcm, .ChaCha20Poly1305]
+	for suite in suites {
+		let srv = StartPqMockServer(PqMockServerConfig{
+			hostSeed: hostSeed
+			cipher: suite
+			expectedUser: "pqops"
+			expectedPassword: "pw-secret-value"
+			allowPq: true
+			enableStrictKex: true
+		})
+		var kh = KnownHosts.Empty()
+		kh.AddEd25519("127.0.0.1", srv.port, hostPub)
+		var cli = MustOk(SshClient.Connect(SshClientConfig{
+			host: "127.0.0.1"
+			port: srv.port
+			username: "pqops"
+			auth: .Password("pw-secret-value")
+			knownHosts: kh
+			preferredCiphers: [suite]
+		}))
+		t.Equal(cli.Negotiated().kexAlg, KEX_ALG_MLKEM768_X25519)
+		let out = MustOk(cli.Exec("ping"))
+		t.Equal(out.StdoutString(), "mlkem768x25519-sha256:ping")
+		t.Equal(out.exitCode, 0u32)
+		cli.Close()
+		srv.task.Join()
+	}
+
+	// 2. Default client gracefully falls back to curve25519-sha256 against classical server.
+	let classicSrv = StartPqMockServer(PqMockServerConfig{
+		hostSeed: hostSeed
+		cipher: .Aes256Gcm
+		expectedUser: "pqops"
+		expectedPassword: "pw-secret-value"
+		allowPq: false
+		enableStrictKex: false
+	})
+	var khClassic = KnownHosts.Empty()
+	khClassic.AddEd25519("127.0.0.1", classicSrv.port, hostPub)
+	var cliFallback = MustOk(SshClient.Connect(SshClientConfig{
+		host: "127.0.0.1"
+		port: classicSrv.port
+		username: "pqops"
+		auth: .Password("pw-secret-value")
+		knownHosts: khClassic
+	}))
+	t.Equal(cliFallback.Negotiated().kexAlg, KEX_ALG_CURVE25519)
+	cliFallback.Close()
+	classicSrv.task.Join()
+
+	// 3. PQ-only client MUST fail-closed against classical-only server.
+	let classicSrv2 = StartPqMockServer(PqMockServerConfig{
+		hostSeed: hostSeed
+		cipher: .Aes256Gcm
+		expectedUser: "pqops"
+		expectedPassword: "pw-secret-value"
+		allowPq: false
+		enableStrictKex: false
+	})
+	var khClassic2 = KnownHosts.Empty()
+	khClassic2.AddEd25519("127.0.0.1", classicSrv2.port, hostPub)
+	match SshClient.Connect(SshClientConfig{
+		host: "127.0.0.1"
+		port: classicSrv2.port
+		username: "pqops"
+		auth: .Password("pw-secret-value")
+		knownHosts: khClassic2
+		preferredKexAlgs: [KEX_ALG_MLKEM768_X25519]
+	}) {
+		.Ok(_) => t.Fail("PQ-only client must reject classical server")
+		.Err(e) => ExpectSshErrKind(t, e, .KexFailed, "PQ-only TCP reject")
+	}
+	classicSrv2.task.Join()
+
+	// 4. MITM flips 1 bit in ML-KEM ciphertext in-flight -> MUST fail-closed with KexFailed.
+	let mitmSrv = StartPqMockServer(PqMockServerConfig{
+		hostSeed: hostSeed
+		cipher: .Aes256Gcm
+		expectedUser: "pqops"
+		expectedPassword: "pw-secret-value"
+		allowPq: true
+		enableStrictKex: true
+		tamperReplyCiphertext: true
+	})
+	var khMitm = KnownHosts.Empty()
+	khMitm.AddEd25519("127.0.0.1", mitmSrv.port, hostPub)
+	match SshClient.Connect(SshClientConfig{
+		host: "127.0.0.1"
+		port: mitmSrv.port
+		username: "pqops"
+		auth: .Password("pw-secret-value")
+		knownHosts: khMitm
+	}) {
+		.Ok(_) => t.Fail("in-flight tampered PQ reply must fail-closed")
+		.Err(e) => ExpectSshErrKind(t, e, .KexFailed, "MITM PQ tamper")
+	}
+	mitmSrv.task.Join()
+
+	// 5. 8-way concurrent mixed PQ + classical handshakes under --race.
+	let tasks: List[Task[String]] = []
+	let servers: List[StartedPqMock] = []
+	var idx: I64 = 0
+	for idx < 8 {
+		let usePq = idx % 2 == 0
+		let suite: CipherSuite = if idx % 4 < 2 {
+			.Aes256Gcm
+		} else {
+			.ChaCha20Poly1305
+		}
+		let srv = StartPqMockServer(PqMockServerConfig{
+			hostSeed: hostSeed
+			cipher: suite
+			expectedUser: "pqops"
+			expectedPassword: "pw-secret-value"
+			allowPq: usePq
+			enableStrictKex: usePq
+		})
+		servers.Push(srv)
+		let port = srv.port
+		let task = spawn {
+			var kh = KnownHosts.Empty()
+			kh.AddEd25519("127.0.0.1", port, hostPub)
+			var cli = match SshClient.Connect(SshClientConfig{
+				host: "127.0.0.1"
+				port: port
+				username: "pqops"
+				auth: .Password("pw-secret-value")
+				knownHosts: kh
+				preferredCiphers: [suite]
+			}) {
+				.Ok(c) => c
+				.Err(e) => return "ERR:" + e.ToString()
+			}
+			let out = match cli.Exec("ok") {
+				.Ok(o) => o.StdoutString()
+				.Err(e) => "ERR:" + e.ToString()
+			}
+			cli.Close()
+			out
+		}
+		tasks.Push(task)
+		idx += 1
+	}
+	idx = 0
+	for idx < 8 {
+		let got = tasks[idx].Join()
+		let want = if idx % 2 == 0 {
+			"mlkem768x25519-sha256:ok"
+		} else {
+			"curve25519-sha256:ok"
+		}
+		t.Equal(got, want)
+		servers[idx].task.Join()
+		idx += 1
+	}
+}
