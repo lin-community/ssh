@@ -1,0 +1,185 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>PQ KEX, SFTP v3, MuxPool &amp; SSRF Guard Guide · ssh 0.3.2 for Lin Lang</title>
+  <meta name="description" content="Hands-on Lin Programming Language guide for lin-community/ssh 0.3.2: RFC 10042 mlkem768x25519-sha256 PQ KEX, Fail-Closed known_hosts, zero-alloc SFTP v3, ~/.ssh/config resolution, MuxPool, and direct-tcpip SSRF protection.">
+  <link rel="canonical" href="https://lin-community.github.io/ssh/guides/pq-kex-sftp-mux/">
+  <link rel="alternate" hreflang="en" href="https://lin-community.github.io/ssh/guides/pq-kex-sftp-mux/">
+  <link rel="alternate" hreflang="x-default" href="https://lin-community.github.io/ssh/guides/pq-kex-sftp-mux/">
+  <link rel="alternate" type="text/plain" title="LLMs.txt" href="../../llms.txt">
+  <meta property="og:type" content="article">
+  <meta property="og:site_name" content="ssh · Lin Programming Language">
+  <meta property="og:title" content="Guide: Hybrid PQ KEX, SFTP v3, MuxPool &amp; SSRF Guard with ssh 0.3.2">
+  <meta property="og:description" content="Step-by-step pure-Lin SSH-2 recipes on Lin 0.22.0: mlkem768x25519-sha256, Fail-Closed known_hosts, SFTP v3, and ValidateForwardTarget.">
+  <meta property="og:url" content="https://lin-community.github.io/ssh/guides/pq-kex-sftp-mux/">
+  <meta property="og:image" content="https://lin-community.github.io/ssh/assets/og-card.png">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="PQ KEX, SFTP v3 &amp; MuxPool Guide · ssh 0.3.2">
+  <meta name="twitter:description" content="Production Lin 0.22.0 guide for pure-Lin SSH-2, PQ KEX, SFTP v3, and SSRF-safe port forwarding.">
+  <meta name="twitter:image" content="https://lin-community.github.io/ssh/assets/og-card.png">
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@type": "TechArticle",
+    "headline": "Guide: Hybrid PQ KEX, SFTP v3, MuxPool & SSRF Guard with ssh 0.3.2",
+    "description": "Hands-on Lin Programming Language recipes for pure-Lin SSH-2 connections, RFC 10042 PQ KEX, SFTP v3 transfers, and SSRF-guarded port forwarding.",
+    "url": "https://lin-community.github.io/ssh/guides/pq-kex-sftp-mux/",
+    "about": {
+      "@type": "SoftwareApplication",
+      "name": "ssh",
+      "softwareVersion": "0.3.2",
+      "programmingLanguage": "Lin",
+      "license": "https://www.apache.org/licenses/LICENSE-2.0",
+      "codeRepository": "https://github.com/lin-community/ssh",
+      "url": "https://lin-community.github.io/ssh/"
+    }
+  }
+  </script>
+  <link rel="icon" type="image/svg+xml" href="../../assets/ssh.svg">
+  <script>
+    (() => {
+      const root = document.documentElement;
+      let theme = matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+      try {
+        const saved = localStorage.getItem("lin-doc-theme");
+        if (saved === "light" || saved === "dark") theme = saved;
+      } catch {}
+      root.dataset.theme = theme;
+    })();
+  </script>
+  <link rel="stylesheet" href="../../index.css">
+</head>
+<body>
+  <header class="site-header">
+    <div class="container header-inner">
+      <a class="brand" href="../../">
+        <img class="brand-logo" src="../../assets/ssh.svg" width="30" height="30" alt="">
+        <span class="brand-word">ssh</span>
+        <span class="brand-ver">v0.3.2</span>
+      </a>
+      <nav class="main-nav" aria-label="Primary">
+        <a href="../../">Home</a>
+        <a href="../../zh/">中文</a>
+        <a href="../../vs/openssh-russh-golang-crypto-ssh/">Comparison</a>
+        <a href="../../llms.txt">llms.txt</a>
+      </nav>
+    </div>
+  </header>
+
+  <main class="subpage-main">
+    <div class="container">
+      <article class="subpage-article">
+        <div class="subpage-crumb">
+          <a href="../../">ssh</a><span>/</span><span>Guide</span>
+        </div>
+        <h1>Hybrid PQ KEX, SFTP v3, MuxPool &amp; SSRF Guard</h1>
+        <p class="subpage-lead">
+          Configure production pure-Lin SSH-2 connections with <code>lin-community/ssh 0.3.2</code> on <strong>Lin 0.22.0</strong>:
+          strict RFC 10042 PQ KEX, Fail-Closed <code>known_hosts</code>, <code>~/.ssh/config</code> resolution, verified SFTP atomic writes, and SSRF-safe port forwarding.
+        </p>
+
+        <h2>1. Add Dependency</h2>
+        <div class="code-win">
+          <div class="code-head"><span>lin.toml</span></div>
+          <pre class="code-pre">[dependencies]
+"lin-community/ssh" = "^0.3.2"</pre>
+        </div>
+
+        <h2>2. Enforce PQ-Only RFC 10042 Handshake + Fail-Closed <code>known_hosts</code></h2>
+        <p>By default <code>SshClient.Connect</code> negotiates <code>mlkem768x25519-sha256</code> first and falls back to <code>curve25519-sha256</code>. Pass <code>preferredKexAlgs: [ssh.KEX_ALG_MLKEM768_X25519]</code> to require hybrid post-quantum KEX strictly:</p>
+        <div class="code-win">
+          <div class="code-head"><span>pq_connect.lin</span></div>
+          <pre class="code-pre">import ssh
+
+fun ConnectPqStrict(knownHostsText: String, seed: Array[U8, 32]) -> Unit ! ssh.SshError {
+	let kh = try ssh.KnownHosts.Parse(knownHostsText)
+	var client = try ssh.SshClient.Connect(ssh.SshClientConfig{
+		host: "10.0.0.12"
+		port: 22u16
+		username: "ops"
+		auth: .Ed25519(seed)
+		knownHosts: kh
+		preferredKexAlgs: [ssh.KEX_ALG_MLKEM768_X25519]
+	})
+	defer { client.Close() }
+
+	let res = try client.Exec("hostname -f")
+	Println(res.StdoutString())
+	.Ok(.())
+}</pre>
+        </div>
+
+        <h2>3. Resolve OpenSSH <code>~/.ssh/config</code> &amp; Verified SFTP Transfers</h2>
+        <p>Parse OpenSSH host blocks with first-match-wins semantics, fetch remote files via SFTP v3, and commit locally with read-back SHA-256 verification and atomic rename:</p>
+        <div class="code-win">
+          <div class="code-head"><span>sftp_verified.lin</span></div>
+          <pre class="code-pre">import ssh
+
+fun FetchConfig(cfgText: String, hostAlias: String, kh: ssh.KnownHosts, seed: Array[U8, 32]) -> Unit ! ssh.SshError {
+	let cfg = try ssh.ParseSshConfig(cfgText)
+	let entry = cfg.ResolveHost(hostAlias)
+	var client = try ssh.SshClient.Connect(ssh.SshClientConfig{
+		host: entry.hostName
+		port: entry.port
+		username: entry.user
+		auth: .Ed25519(seed)
+		knownHosts: kh
+	})
+	defer { client.Close() }
+
+	var sftp = try client.OpenSftp()
+	let bytes = try sftp.ReadFile(var client, "/etc/app/prod.toml", 262144)
+	sftp.Close(var client)
+	try ssh.AtomicWriteVerifiedFile("/var/cache/prod.toml", bytes.AsSlice())
+	.Ok(.())
+}</pre>
+        </div>
+
+        <h2>4. Fail-Closed RFC 4254 §7.2 Port-Forwarding SSRF Guard</h2>
+        <p>Always validate <code>direct-tcpip</code> targets before opening forwarding channels to block port <code>0</code>, control characters, obfuscated numeric IPs, and cloud metadata endpoints (<code>169.254.0.0/16</code>, <code>100.100.100.200</code>, <code>fd00:ec2::254</code>, <code>fe80::/10</code>, <code>metadata.google.internal</code>):</p>
+        <div class="code-win">
+          <div class="code-head"><span>ssrf_guard.lin</span></div>
+          <pre class="code-pre">import ssh
+
+fun CheckForward(host: String, port: U16) -> Unit ! ssh.SshError {
+	// allowLoopbackOnly = true permits only explicit loopback targets
+	try ssh.ValidateForwardTarget(host, port, true)
+	.Ok(.())
+}</pre>
+        </div>
+
+        <h2>5. Verify Locally with <code>lin</code></h2>
+        <div class="code-win">
+          <div class="code-head"><span>shell</span></div>
+          <pre class="code-pre">lin fmt --check .
+lin check --deny-warnings --include-tests .
+lin check --deny-warnings --target wasm32-wasi .
+lin test --no-cache --opt speed .
+lin test --no-cache --race .
+lin test --no-cache --ubsan .</pre>
+        </div>
+      </article>
+    </div>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container">
+      <div class="footer-bottom" style="margin-top:0;border-top:0;padding-top:0">
+        <span>ssh 0.3.2 &middot; Apache-2.0 &middot; Lin &ge; 0.22.0</span>
+        <span>
+          <a href="../../">Home</a> &middot;
+          <a href="../../zh/">中文</a> &middot;
+          <a href="../../vs/openssh-russh-golang-crypto-ssh/">Comparison</a> &middot;
+          <a href="../../llms.txt">llms.txt</a> &middot;
+          <a href="https://lin-community.github.io/grove/" target="_blank" rel="noopener noreferrer">Grove</a> &middot;
+          <a href="https://github.com/linlang-dev/lin" target="_blank" rel="noopener noreferrer">Lin</a>
+        </span>
+      </div>
+    </div>
+  </footer>
+</body>
+</html>

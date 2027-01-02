@@ -1,0 +1,424 @@
+<!doctype html>
+<html lang="zh-CN" data-base="../" data-default-lang="zh">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>ssh 0.3.2 · 面向 Lin 编程语言的纯 Lin SSH-2 与后量子混合 KEX 协议库</title>
+  <meta name="description" content="面向 Lin 编程语言（Lin Lang / Lin Programming Language）的纯 Lin RFC 4251-4254 SSH-2 客户端与 Sans-IO 协议库：默认 RFC 10042 mlkem768x25519-sha256 混合后量子 KEX、AES-256-GCM（236.9 MB/s 零分配）、ChaCha20-Poly1305、强制 Fail-Closed known_hosts、SFTP v3（7.45 GB/s 零分配）、MuxPool 与 direct-tcpip SSRF 防护。">
+  <link rel="canonical" href="https://lin-community.github.io/ssh/zh/">
+  <link rel="alternate" hreflang="en" href="https://lin-community.github.io/ssh/">
+  <link rel="alternate" hreflang="zh-CN" href="https://lin-community.github.io/ssh/zh/">
+  <link rel="alternate" hreflang="x-default" href="https://lin-community.github.io/ssh/">
+  <link rel="alternate" type="text/plain" title="LLMs.txt" href="../llms.txt">
+  <meta property="og:type" content="website">
+  <meta property="og:site_name" content="ssh · Lin 编程语言">
+  <meta property="og:title" content="ssh 0.3.2 · 纯 Lin SSH-2、RFC 10042 混合后量子 KEX 与 SFTP v3">
+  <meta property="og:description" content="零 FFI 纯 Lin SSH-2 协议库：mlkem768x25519-sha256 混合后量子 KEX、强制 Fail-Closed known_hosts、零分配 AEAD 传输（236.9 MB/s）与 SFTP v3（7.45 GB/s）。">
+  <meta property="og:url" content="https://lin-community.github.io/ssh/zh/">
+  <meta property="og:image" content="https://lin-community.github.io/ssh/assets/og-card.png">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta property="og:locale" content="zh_CN">
+  <meta property="og:locale:alternate" content="en_US">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="ssh 0.3.2 · 面向 Lin 编程语言的纯 Lin SSH-2 与后量子 KEX 协议库">
+  <meta name="twitter:description" content="RFC 10042 mlkem768x25519-sha256 混合后量子 KEX、Fail-Closed known_hosts、零分配 AES-GCM 与 SFTP v3。">
+  <meta name="twitter:image" content="https://lin-community.github.io/ssh/assets/og-card.png">
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@type": "SoftwareApplication",
+    "name": "ssh",
+    "alternateName": "lin-community/ssh for Lin Programming Language",
+    "inLanguage": "zh-CN",
+    "applicationCategory": "DeveloperApplication",
+    "operatingSystem": "Linux, macOS, Windows, WebAssembly",
+    "programmingLanguage": "Lin",
+    "license": "https://www.apache.org/licenses/LICENSE-2.0",
+    "softwareVersion": "0.3.2",
+    "codeRepository": "https://github.com/lin-community/ssh",
+    "url": "https://lin-community.github.io/ssh/zh/",
+    "description": "面向 Lin 编程语言的纯 Lin RFC 4251-4254 SSH-2 客户端库，支持 RFC 10042 mlkem768x25519-sha256 混合后量子 KEX、AEAD 加密传输、默认 Fail-Closed known_hosts 与 SFTP v3。"
+  }
+  </script>
+  <link rel="icon" type="image/svg+xml" href="../assets/ssh.svg">
+  <link rel="preload" href="../assets/InterVariable.woff2" as="font" type="font/woff2" crossorigin>
+  <script>
+    (() => {
+      const root = document.documentElement;
+      const q = new URLSearchParams(location.search).get("theme");
+      let theme = matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+      try {
+        const saved = localStorage.getItem("lin-doc-theme");
+        if (saved === "light" || saved === "dark") theme = saved;
+      } catch {}
+      if (q === "light" || q === "dark") theme = q;
+      root.dataset.theme = theme;
+    })();
+  </script>
+  <link rel="stylesheet" href="../index.css">
+</head>
+<body>
+  <svg hidden aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
+    <symbol id="i-sun" viewBox="0 0 24 24"><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5M17 12a5 5 0 1 1-10 0 5 5 0 0 1 10 0"/></symbol>
+    <symbol id="i-moon" viewBox="0 0 24 24"><path d="M20.5 14A9 9 0 0 1 10 3.5 9 9 0 1 0 20.5 14Z"/></symbol>
+    <symbol id="i-menu" viewBox="0 0 24 24"><path d="M3 6h18M3 12h18M3 18h18"/></symbol>
+    <symbol id="i-close" viewBox="0 0 24 24"><path d="M5 5l14 14M5 19 19 5"/></symbol>
+    <symbol id="i-copy" viewBox="0 0 24 24"><path d="M9 10a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1v10a1 1 0 0 1-1 1H10a1 1 0 0 1-1-1ZM5 15H4a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1v1"/></symbol>
+    <symbol id="i-shield" viewBox="0 0 24 24"><path d="m12 3 9 4v5q0 6-9 10-9-4-9-10V7Zm-4 9 3 3 5-6"/></symbol>
+    <symbol id="i-lock" viewBox="0 0 24 24"><rect x="4" y="11" width="16" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></symbol>
+    <symbol id="i-bolt" viewBox="0 0 24 24"><path d="M13 2 3 14h7l-1 8 10-12h-7Z"/></symbol>
+    <symbol id="i-layers" viewBox="0 0 24 24"><path d="m12 3 9 5-9 5-9-5Zm-9 9 9 5 9-5m-18 4 9 5 9-5"/></symbol>
+    <symbol id="i-arrow" viewBox="0 0 24 24"><path d="M5 12h14m-6-6 6 6-6 6"/></symbol>
+  </svg>
+
+  <a class="skip" href="#configurator">跳转到正文</a>
+
+  <header class="site-header">
+    <div class="container header-inner">
+      <a class="brand" href="#top">
+        <img class="brand-logo" src="../assets/ssh.svg" width="30" height="30" alt="">
+        <span class="brand-word">ssh</span>
+        <span class="brand-ver">v0.3.2</span>
+      </a>
+      <nav class="main-nav" id="mainNav" aria-label="主导航">
+        <a href="#configurator">协议配置器</a>
+        <a href="#protocol">RFC 与安全矩阵</a>
+        <a href="#benchmarks">性能基准</a>
+        <a href="../vs/openssh-russh-golang-crypto-ssh/">横向对比</a>
+        <a href="../guides/pq-kex-sftp-mux/">实战指南</a>
+        <a href="../llms.txt">llms.txt</a>
+      </nav>
+      <div class="header-actions">
+        <a class="lang-btn" href="../">EN</a>
+        <button class="icon-btn" id="themeBtn" type="button" aria-label="切换主题">
+          <svg class="icon icon-moon" aria-hidden="true"><use href="#i-moon"></use></svg>
+          <svg class="icon icon-sun" aria-hidden="true"><use href="#i-sun"></use></svg>
+        </button>
+        <a class="icon-btn" href="https://github.com/lin-community/ssh" target="_blank" rel="noopener noreferrer" aria-label="GitHub 仓库">
+          <svg width="19" height="19" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 2C6.477 2 2 6.484 2 12.017c0 4.425 2.865 8.18 6.839 9.504.5.092.682-.217.682-.483 0-.237-.008-.868-.013-1.703-2.782.605-3.369-1.343-3.369-1.343-.454-1.158-1.11-1.466-1.11-1.466-.908-.62.069-.608.069-.608 1.003.07 1.53 1.032 1.53 1.032.892 1.53 2.341 1.088 2.91.832.092-.647.35-1.088.636-1.338-2.22-.253-4.555-1.113-4.555-4.951 0-1.093.39-1.988 1.029-2.688-.103-.253-.446-1.272.098-2.65 0 0 .84-.27 2.75 1.026A9.564 9.564 0 0 1 12 6.844a9.59 9.59 0 0 1 2.504.337c1.909-1.296 2.747-1.027 2.747-1.027.546 1.379.202 2.398.1 2.651.64.7 1.028 1.595 1.028 2.688 0 3.848-2.339 4.695-4.566 4.943.359.309.678.92.678 1.855 0 1.338-.012 2.419-.012 2.747 0 .268.18.58.688.482A10.019 10.019 0 0 0 22 12.017C22 6.484 17.522 2 12 2Z"/></svg>
+        </a>
+        <button class="icon-btn menu-btn" id="menuBtn" type="button" aria-label="展开菜单" aria-expanded="false" aria-controls="mainNav">
+          <svg class="icon icon-menu" aria-hidden="true"><use href="#i-menu"></use></svg>
+          <svg class="icon icon-close" aria-hidden="true"><use href="#i-close"></use></svg>
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <main id="top">
+    <section class="hero">
+      <div class="container hero-grid">
+        <div>
+          <div class="badge-row">
+            <span class="pill pill-accent"><span class="pulse-dot"></span>v0.3.2 &middot; 纯 Lin [pure] &middot; 零 FFI</span>
+            <span class="pill">Lin &ge; 0.22.0 &middot; Apache-2.0</span>
+          </div>
+          <h1>纯 Lin 后量子 SSH-2 与 SFTP v3 协议库。</h1>
+          <p class="hero-lead">
+            面向 <strong>Lin 编程语言</strong> 的 RFC 4251&ndash;4254 SSH-2 客户端与 Sans-IO 协议核心：
+            默认优先 RFC 10042 <code>mlkem768x25519-sha256</code> 混合后量子密钥交换、纯现代 AEAD 加密传输、
+            强制 Fail-Closed <code>known_hosts</code> 校验、零分配 SFTP v3、<code>MuxPool</code> 与 <code>direct-tcpip</code> SSRF 防护。
+          </p>
+          <div class="hero-actions">
+            <a class="btn primary" href="../guides/pq-kex-sftp-mux/">PQ KEX 与 SFTP 指南</a>
+            <a class="btn secondary" href="../vs/openssh-russh-golang-crypto-ssh/">对比 OpenSSH / russh</a>
+            <button class="cmd-chip" type="button" data-copy="lin add lin-community/ssh">
+              <code>$ lin add lin-community/ssh</code>
+              <svg class="icon" aria-hidden="true"><use href="#i-copy"></use></svg>
+              <span>复制</span>
+            </button>
+          </div>
+          <div class="kpi-strip">
+            <div class="kpi-card">
+              <div class="kpi-val">7.45 GB/s</div>
+              <div class="kpi-lbl">SFTP 4 KiB 零分配</div>
+            </div>
+            <div class="kpi-card">
+              <div class="kpi-val">236.9 MB/s</div>
+              <div class="kpi-lbl">AES-256-GCM 16 KiB</div>
+            </div>
+            <div class="kpi-card">
+              <div class="kpi-val">RFC 10042</div>
+              <div class="kpi-lbl">ML-KEM-768 + X25519</div>
+            </div>
+            <div class="kpi-card">
+              <div class="kpi-val">0 FFI</div>
+              <div class="kpi-lbl">单依赖 pqc ^0.2.5</div>
+            </div>
+          </div>
+        </div>
+
+        <div class="code-win">
+          <div class="code-head">
+            <div class="code-dots"><span></span><span></span><span></span></div>
+            <span>quickstart.lin &middot; Fail-Closed SSH-2 + SFTP v3</span>
+            <button class="code-copy" type="button" data-copy-target="heroSnippet">
+              <svg class="icon" aria-hidden="true"><use href="#i-copy"></use></svg>
+              <span>复制</span>
+            </button>
+          </div>
+          <pre class="code-pre" id="heroSnippet">import ssh
+
+fun Example(knownHostsText: String, seed: Array[U8, 32]) -> Unit ! ssh.SshError {
+	let kh = try ssh.KnownHosts.Parse(knownHostsText)
+	var client = try ssh.SshClient.Connect(ssh.SshClientConfig{
+		host: "127.0.0.1"
+		port: 22u16
+		username: "ops"
+		auth: .Ed25519(seed)
+		knownHosts: kh
+	})
+	defer { client.Close() }
+
+	let res = try client.Exec("uname -a")
+	Println(res.StdoutString())
+
+	var sftp = try client.OpenSftp()
+	try sftp.WriteFile(var client, "/srv/demo.txt", "hello ssh".Bytes())
+	let data = try sftp.ReadFile(var client, "/srv/demo.txt", 1048576)
+	sftp.Close(var client)
+	.Ok(.())
+}</pre>
+        </div>
+      </div>
+    </section>
+
+    <section class="section alt" id="configurator">
+      <div class="container">
+        <div class="sec-head">
+          <div class="eyebrow">交互式协议配置器</div>
+          <h2>SSH-2 握手、AEAD 与子系统组合器</h2>
+          <p>自由切换后量子 KEX 策略、AEAD 加密套件、SFTP v3、<code>MuxPool</code> 原子写盘与 RFC 4254 SSRF 拦截规则，实时查看安全基线并生成可运行的 Lin 0.22.0 代码。</p>
+        </div>
+        <div class="builder-grid">
+          <div class="panel">
+            <h3>1. 安全与传输配置</h3>
+            <div class="preset-row">
+              <button class="preset-btn active" type="button" data-ssh-preset="balanced">PQ 优先默认</button>
+              <button class="preset-btn" type="button" data-ssh-preset="pqStrict">严格仅 PQ</button>
+              <button class="preset-btn" type="button" data-ssh-preset="chacha">ChaCha20 + Mux</button>
+              <button class="preset-btn" type="button" data-ssh-preset="classical">古典 X25519</button>
+            </div>
+            <div class="toggle-list">
+              <label class="toggle-item">
+                <div style="width:100%">
+                  <strong>密钥交换算法（KEX）</strong>
+                  <span>RFC 10042 混合 ML-KEM-768+X25519 或 RFC 8731 Curve25519</span>
+                  <select id="optKex" style="margin-top:8px;width:100%;padding:7px 10px;border-radius:8px;border:1px solid var(--edge);background:var(--surface)">
+                    <option value="pq-first">mlkem768x25519-sha256（PQ 优先，自动回退 curve25519）</option>
+                    <option value="pq-only">mlkem768x25519-sha256（强制仅允许后量子 KEX）</option>
+                    <option value="x25519">curve25519-sha256（古典回退模式）</option>
+                  </select>
+                </div>
+              </label>
+              <label class="toggle-item">
+                <div style="width:100%">
+                  <strong>传输层 AEAD 套件</strong>
+                  <span>认证标签在解密前严格经 ConstantTimeEq 常数时间校验</span>
+                  <select id="optCipher" style="margin-top:8px;width:100%;padding:7px 10px;border-radius:8px;border:1px solid var(--edge);background:var(--surface)">
+                    <option value="aes256-gcm">aes256-gcm@openssh.com（236.9 MB/s，0 B/0a）</option>
+                    <option value="chacha20">chacha20-poly1305@openssh.com（112.6 MB/s，0 B/0a）</option>
+                  </select>
+                </div>
+              </label>
+              <label class="toggle-item">
+                <input type="checkbox" id="optSftp" checked>
+                <div>
+                  <strong>SFTP v3 文件子系统</strong>
+                  <span>ReadFile / WriteFile / ReadDir / Stat + 7.45 GB/s 零分配帧编解码</span>
+                </div>
+              </label>
+              <label class="toggle-item">
+                <input type="checkbox" id="optMux">
+                <div>
+                  <strong>MuxPool + SHA-256 原子写盘</strong>
+                  <span>线程安全会话池槽位上限 + 临时文件回读 SHA-256 校验原子重命名</span>
+                </div>
+              </label>
+              <label class="toggle-item">
+                <input type="checkbox" id="optSsrf" checked>
+                <div>
+                  <strong>RFC 4254 §7.2 SSRF 转发防护</strong>
+                  <span>拦截端口 0、混淆数字 IP 与云元数据地址（169.254.0.0/16、fd00:ec2::254）</span>
+                </div>
+              </label>
+            </div>
+            <div class="posture-badges" id="sshPostureBadges"></div>
+          </div>
+
+          <div class="code-win">
+            <div class="code-head">
+              <div class="code-dots"><span></span><span></span><span></span></div>
+              <span>session.lin &middot; 生成的 Lin 0.22.0 代码</span>
+              <button class="code-copy" type="button" data-copy-target="sshConfigOut">
+                <svg class="icon" aria-hidden="true"><use href="#i-copy"></use></svg>
+                <span>复制</span>
+              </button>
+            </div>
+            <pre class="code-pre" id="sshConfigOut"></pre>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="section" id="protocol">
+      <div class="container">
+        <div class="sec-head">
+          <div class="eyebrow">协议与安全矩阵</div>
+          <h2>默认加固、零盲目信任</h2>
+          <p>敏感密钥缓冲退出即显式清零，全部帧解析硬限 <code>256 KiB</code>，Sans-IO 核心零警告支持 <code>native</code>、<code>x86_64-linux</code>、<code>wasm32-wasi</code> 与 <code>js-none</code>。</p>
+        </div>
+        <div class="card-grid">
+          <article class="card">
+            <div class="card-icon"><svg class="icon"><use href="#i-lock"></use></svg></div>
+            <h3>RFC 10042 混合后量子 KEX</h3>
+            <p>完整实现兼容 OpenSSH 的 <code>mlkem768x25519-sha256</code>（<code>C_INIT</code> 1216 B、<code>S_REPLY</code> 1120 B、FIPS 203 隐式拒绝），并附带服务端辅助 API <code>BuildServerKexInit</code> 与 <code>CompleteServerHybridKex</code>。</p>
+            <div class="card-meta">src/kex_pq.lin &middot; pqc ^0.2.5</div>
+          </article>
+          <article class="card">
+            <div class="card-icon"><svg class="icon"><use href="#i-shield"></use></svg></div>
+            <h3>强制 Fail-Closed <code>known_hosts</code></h3>
+            <p>未知主机返回 <code>HostKeyUnknown</code>，公钥变更立即返回 <code>HostKeyMismatch</code>。显式拦截 Ed25519 小阶点公钥与全零/低阶 X25519 共享密钥。</p>
+            <div class="card-meta">无盲目 TOFU &middot; RFC 8709 Ed25519</div>
+          </article>
+          <article class="card">
+            <div class="card-icon"><svg class="icon"><use href="#i-bolt"></use></svg></div>
+            <h3>现代 AEAD 与零分配编解码</h3>
+            <p>支持硬件加速 <code>aes256-gcm@openssh.com</code> 与 4 路 SIMD <code>chacha20-poly1305@openssh.com</code>，搭配自动清零 scratch 的 <code>EncodePacketWithScratch</code> / <code>DecodePacketInto</code>。</p>
+            <div class="card-meta">0 B / 0 allocs 热路径</div>
+          </article>
+          <article class="card">
+            <div class="card-icon"><svg class="icon"><use href="#i-layers"></use></svg></div>
+            <h3>SFTP v3 与 <code>MuxPool</code></h3>
+            <p>零分配 <code>EncodeSftpWriteInto</code> / <code>TryDecodeSftpFrameSpan</code>、线程安全 <code>MuxPool</code> 槽位管理、有界输出 <code>CapExecOutput</code> 与 SHA-256 原子写盘 <code>AtomicWriteVerifiedFile</code>。</p>
+            <div class="card-meta">7.45 GB/s SFTP 4 KiB 帧</div>
+          </article>
+          <article class="card">
+            <div class="card-icon"><svg class="icon"><use href="#i-shield"></use></svg></div>
+            <h3>OpenSSH 配置与 SSRF 防护</h3>
+            <p>遵循首次匹配优先的 <code>~/.ssh/config</code> 解析器（支持 <code>*</code>/<code>?</code>/<code>!pattern</code> 与 <code>~</code> 展开）及 Fail-Closed <code>ValidateForwardTarget</code> 转发目标白名单拦截。</p>
+            <div class="card-meta">RFC 4254 §7.2 direct-tcpip</div>
+          </article>
+          <article class="card">
+            <div class="card-icon"><svg class="icon"><use href="#i-bolt"></use></svg></div>
+            <h3>S 级对抗与故障注入回归套件</h3>
+            <p><code>src/ssh_s_fault_test.lin</code> 覆盖畸形包、strict-KEX 违规、AEAD 标签篡改序号保护、32 位回绕与 SFTP 边界，全量通过 <code>--opt speed</code>、<code>--race</code> 与 <code>--ubsan</code>。</p>
+            <div class="card-meta">Lin 0.22.0 实测通过</div>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <section class="section alt" id="benchmarks">
+      <div class="container">
+        <div class="sec-head">
+          <div class="eyebrow">Lin 0.22.0 实测基准</div>
+          <h2>零分配传输与 SFTP 吞吐表现</h2>
+          <p>基于 <code>aarch64-macos</code>（<code>Lin 0.22.0</code>，<code>ssh 0.3.2</code>）执行 <code>lin bench --opt speed --samples 5 --time 200ms .</code> 实测，零 C FFI。</p>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>基准项</th>
+                <th>中位数（0.3.2）</th>
+                <th>吞吐</th>
+                <th>B/op</th>
+                <th>分配次数</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr><td><code>BenchSftpWriteFrameInto4KB</code>（零分配）</td><td><strong>512.0 ns</strong></td><td><strong>7.45 GB/s</strong></td><td><strong>0 B</strong></td><td><strong>0</strong></td></tr>
+              <tr><td><code>BenchSftpWriteFrame4KB</code></td><td>3.9 &mu;s</td><td>989.8 MB/s</td><td>8.1 KB</td><td>4</td></tr>
+              <tr><td><code>BenchAes256GcmPacketInto16KB</code>（零分配）</td><td><strong>66.0 &mu;s</strong></td><td><strong>236.9 MB/s</strong></td><td><strong>0 B</strong></td><td><strong>0</strong></td></tr>
+              <tr><td><code>BenchAes256GcmPacket16KB</code></td><td>85.3 &mu;s</td><td>183.2 MB/s</td><td>64.3 KB</td><td>8</td></tr>
+              <tr><td><code>BenchAes256GcmPacketInto1KB</code>（零分配）</td><td><strong>5.8 &mu;s</strong></td><td><strong>169.8 MB/s</strong></td><td><strong>0 B</strong></td><td><strong>0</strong></td></tr>
+              <tr><td><code>BenchAes256GcmPacket1KB</code></td><td>10.3 &mu;s</td><td>95.2 MB/s</td><td>4.9 KB</td><td>8</td></tr>
+              <tr><td><code>BenchChaCha20Poly1305PacketInto16KB</code>（零分配）</td><td><strong>138.7 &mu;s</strong></td><td><strong>112.6 MB/s</strong></td><td><strong>0 B</strong></td><td><strong>0</strong></td></tr>
+              <tr><td><code>BenchChaCha20Poly1305Packet16KB</code></td><td>210.2 &mu;s</td><td>74.3 MB/s</td><td>64.3 KB</td><td>8</td></tr>
+              <tr><td><code>BenchChaCha20Poly1305PacketInto1KB</code>（零分配）</td><td><strong>17.2 &mu;s</strong></td><td><strong>56.8 MB/s</strong></td><td><strong>0 B</strong></td><td><strong>0</strong></td></tr>
+              <tr><td><code>BenchChaCha20Poly1305Packet1KB</code></td><td>19.3 &mu;s</td><td>50.6 MB/s</td><td>4.9 KB</td><td>8</td></tr>
+              <tr><td><code>BenchWireKexInitRoundTrip</code></td><td>5.7 &mu;s</td><td>&mdash;</td><td>2.0 KB</td><td>32</td></tr>
+            </tbody>
+          </table>
+        </div>
+        <div class="callout">
+          <strong>诚实能力边界：</strong> <code>ssh 0.3.2</code> 专注 SSH-2 客户端与 Sans-IO 协议核（同时提供面向 Bastion 等纯 Lin 服务端的 PQ KEX 辅助函数），有意不提供老旧非 AEAD CBC/HMAC 套件、DSA/SHA-1 公钥及盲目 TOFU。
+        </div>
+      </div>
+    </section>
+
+    <section class="section">
+      <div class="container">
+        <div class="sec-head">
+          <div class="eyebrow">延伸阅读</div>
+          <h2>横向对比与生产实战指南</h2>
+        </div>
+        <div class="link-cards">
+          <a class="link-card" href="../vs/openssh-russh-golang-crypto-ssh/">
+            <div>
+              <h3>ssh 对比 OpenSSH、russh 与 golang.org/x/crypto/ssh</h3>
+              <p>从零 FFI 边界、RFC 10042 后量子默认策略、Fail-Closed known_hosts、零分配 SFTP 与跨目标可移植性诚实对比。</p>
+            </div>
+            <span class="link-card-cta">查看对比 <svg class="icon"><use href="#i-arrow"></use></svg></span>
+          </a>
+          <a class="link-card" href="../guides/pq-kex-sftp-mux/">
+            <div>
+              <h3>实战指南：混合后量子 KEX、SFTP v3、MuxPool 与 SSRF 防护</h3>
+              <p>基于 Lin 0.22.0 的一步步工程实践：强制 PQ KEX、零分配包编解码、~/.ssh/config 解析、SHA-256 原子写盘与安全端口转发。</p>
+            </div>
+            <span class="link-card-cta">阅读指南 <svg class="icon"><use href="#i-arrow"></use></svg></span>
+          </a>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container">
+      <div class="footer-grid">
+        <div class="footer-col">
+          <a class="brand" href="#top" style="margin-bottom:10px">
+            <img class="brand-logo" src="../assets/ssh.svg" width="26" height="26" alt="">
+            <span class="brand-word">ssh 0.3.2</span>
+          </a>
+          <p>面向 Lin 编程语言的纯 Lin RFC 4251&ndash;4254 SSH-2 与 RFC 10042 混合后量子 KEX 协议库。</p>
+        </div>
+        <div class="footer-col">
+          <h4>文档导航</h4>
+          <ul>
+            <li><a href="../">English Home</a></li>
+            <li><a href="../vs/openssh-russh-golang-crypto-ssh/">对比 OpenSSH / russh / Go</a></li>
+            <li><a href="../guides/pq-kex-sftp-mux/">PQ KEX 与 SFTP 指南</a></li>
+            <li><a href="../llms.txt">llms.txt</a></li>
+          </ul>
+        </div>
+        <div class="footer-col">
+          <h4>Lin 森林生态</h4>
+          <ul>
+            <li><a href="https://lin-community.github.io/grove/" target="_blank" rel="noopener noreferrer">Grove</a></li>
+            <li><a href="https://lin-community.github.io/arbor/" target="_blank" rel="noopener noreferrer">Arbor</a></li>
+            <li><a href="https://lin-community.github.io/acorn/" target="_blank" rel="noopener noreferrer">Acorn</a></li>
+            <li><a href="https://lin-community.github.io/bastion/" target="_blank" rel="noopener noreferrer">Bastion</a></li>
+          </ul>
+        </div>
+        <div class="footer-col">
+          <h4>相关链接</h4>
+          <ul>
+            <li><a href="https://github.com/lin-community/ssh" target="_blank" rel="noopener noreferrer">GitHub 仓库</a></li>
+            <li><a href="https://github.com/lin-community/pqc" target="_blank" rel="noopener noreferrer">lin-community/pqc</a></li>
+            <li><a href="https://linlang-dev.github.io/packages/" target="_blank" rel="noopener noreferrer">Lin 包索引</a></li>
+            <li><a href="https://github.com/linlang-dev/lin" target="_blank" rel="noopener noreferrer">Lin 语言</a></li>
+          </ul>
+        </div>
+      </div>
+      <div class="footer-bottom">
+        <span>Apache-2.0 &middot; Lin &ge; 0.22.0 &middot; 100% 纯 Lin（[pure]，零 FFI）</span>
+        <span>https://lin-community.github.io/ssh/zh/</span>
+      </div>
+    </div>
+  </footer>
+  <script src="../index.js"></script>
+</body>
+</html>

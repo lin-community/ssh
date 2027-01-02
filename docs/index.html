@@ -1,0 +1,423 @@
+<!doctype html>
+<html lang="en" data-default-lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>ssh 0.3.2 · Pure-Lin RFC 4251-4254 SSH-2 &amp; PQ KEX for Lin Programming Language</title>
+  <meta name="description" content="Pure-Lin RFC 4251-4254 SSH-2 client and Sans-IO protocol stack for the Lin Programming Language (Lin Lang): RFC 10042 mlkem768x25519-sha256 hybrid PQ KEX, AES-256-GCM (236.9 MB/s, 0 B/0a), ChaCha20-Poly1305, Fail-Closed known_hosts, SFTP v3 (7.45 GB/s zero-alloc), MuxPool, and direct-tcpip SSRF guard.">
+  <link rel="canonical" href="https://lin-community.github.io/ssh/">
+  <link rel="alternate" hreflang="en" href="https://lin-community.github.io/ssh/">
+  <link rel="alternate" hreflang="zh-CN" href="https://lin-community.github.io/ssh/zh/">
+  <link rel="alternate" hreflang="x-default" href="https://lin-community.github.io/ssh/">
+  <link rel="alternate" type="text/plain" title="LLMs.txt" href="llms.txt">
+  <meta property="og:type" content="website">
+  <meta property="og:site_name" content="ssh · Lin Programming Language">
+  <meta property="og:title" content="ssh 0.3.2 · Pure-Lin SSH-2, RFC 10042 PQ KEX &amp; SFTP v3 for Lin Lang">
+  <meta property="og:description" content="Zero-FFI pure-Lin SSH-2 library with mlkem768x25519-sha256 hybrid PQ KEX, Fail-Closed known_hosts, zero-alloc AEAD transport (236.9 MB/s) &amp; SFTP v3 (7.45 GB/s).">
+  <meta property="og:url" content="https://lin-community.github.io/ssh/">
+  <meta property="og:image" content="https://lin-community.github.io/ssh/assets/og-card.png">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta property="og:locale" content="en_US">
+  <meta property="og:locale:alternate" content="zh_CN">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="ssh 0.3.2 · Pure-Lin SSH-2 &amp; PQ KEX for Lin Programming Language">
+  <meta name="twitter:description" content="RFC 10042 mlkem768x25519-sha256 hybrid PQ KEX, Fail-Closed known_hosts, zero-alloc AES-GCM &amp; SFTP v3 in 100% pure Lin.">
+  <meta name="twitter:image" content="https://lin-community.github.io/ssh/assets/og-card.png">
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@type": "SoftwareApplication",
+    "name": "ssh",
+    "alternateName": "lin-community/ssh for Lin Programming Language",
+    "applicationCategory": "DeveloperApplication",
+    "operatingSystem": "Linux, macOS, Windows, WebAssembly",
+    "programmingLanguage": "Lin",
+    "license": "https://www.apache.org/licenses/LICENSE-2.0",
+    "softwareVersion": "0.3.2",
+    "codeRepository": "https://github.com/lin-community/ssh",
+    "url": "https://lin-community.github.io/ssh/",
+    "description": "Pure-Lin RFC 4251-4254 SSH-2 client with RFC 10042 mlkem768x25519-sha256 hybrid PQ KEX, AEAD transport, Fail-Closed known_hosts, multiplexed session channels, and SFTP v3."
+  }
+  </script>
+  <link rel="icon" type="image/svg+xml" href="assets/ssh.svg">
+  <link rel="preload" href="assets/InterVariable.woff2" as="font" type="font/woff2" crossorigin>
+  <script>
+    (() => {
+      const root = document.documentElement;
+      const q = new URLSearchParams(location.search).get("theme");
+      let theme = matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+      try {
+        const saved = localStorage.getItem("lin-doc-theme");
+        if (saved === "light" || saved === "dark") theme = saved;
+      } catch {}
+      if (q === "light" || q === "dark") theme = q;
+      root.dataset.theme = theme;
+    })();
+  </script>
+  <link rel="stylesheet" href="index.css">
+</head>
+<body>
+  <svg hidden aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
+    <symbol id="i-sun" viewBox="0 0 24 24"><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5M17 12a5 5 0 1 1-10 0 5 5 0 0 1 10 0"/></symbol>
+    <symbol id="i-moon" viewBox="0 0 24 24"><path d="M20.5 14A9 9 0 0 1 10 3.5 9 9 0 1 0 20.5 14Z"/></symbol>
+    <symbol id="i-menu" viewBox="0 0 24 24"><path d="M3 6h18M3 12h18M3 18h18"/></symbol>
+    <symbol id="i-close" viewBox="0 0 24 24"><path d="M5 5l14 14M5 19 19 5"/></symbol>
+    <symbol id="i-copy" viewBox="0 0 24 24"><path d="M9 10a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1v10a1 1 0 0 1-1 1H10a1 1 0 0 1-1-1ZM5 15H4a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1v1"/></symbol>
+    <symbol id="i-shield" viewBox="0 0 24 24"><path d="m12 3 9 4v5q0 6-9 10-9-4-9-10V7Zm-4 9 3 3 5-6"/></symbol>
+    <symbol id="i-lock" viewBox="0 0 24 24"><rect x="4" y="11" width="16" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></symbol>
+    <symbol id="i-bolt" viewBox="0 0 24 24"><path d="M13 2 3 14h7l-1 8 10-12h-7Z"/></symbol>
+    <symbol id="i-layers" viewBox="0 0 24 24"><path d="m12 3 9 5-9 5-9-5Zm-9 9 9 5 9-5m-18 4 9 5 9-5"/></symbol>
+    <symbol id="i-arrow" viewBox="0 0 24 24"><path d="M5 12h14m-6-6 6 6-6 6"/></symbol>
+  </svg>
+
+  <a class="skip" href="#configurator">Skip to content</a>
+
+  <header class="site-header">
+    <div class="container header-inner">
+      <a class="brand" href="#top">
+        <img class="brand-logo" src="assets/ssh.svg" width="30" height="30" alt="">
+        <span class="brand-word">ssh</span>
+        <span class="brand-ver">v0.3.2</span>
+      </a>
+      <nav class="main-nav" id="mainNav" aria-label="Primary">
+        <a href="#configurator">Configurator</a>
+        <a href="#protocol">RFC Matrix</a>
+        <a href="#benchmarks">Benchmarks</a>
+        <a href="vs/openssh-russh-golang-crypto-ssh/">Comparison</a>
+        <a href="guides/pq-kex-sftp-mux/">Guide</a>
+        <a href="llms.txt">llms.txt</a>
+      </nav>
+      <div class="header-actions">
+        <a class="lang-btn" href="zh/">中文</a>
+        <button class="icon-btn" id="themeBtn" type="button" aria-label="Toggle theme">
+          <svg class="icon icon-moon" aria-hidden="true"><use href="#i-moon"></use></svg>
+          <svg class="icon icon-sun" aria-hidden="true"><use href="#i-sun"></use></svg>
+        </button>
+        <a class="icon-btn" href="https://github.com/lin-community/ssh" target="_blank" rel="noopener noreferrer" aria-label="GitHub repository">
+          <svg width="19" height="19" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 2C6.477 2 2 6.484 2 12.017c0 4.425 2.865 8.18 6.839 9.504.5.092.682-.217.682-.483 0-.237-.008-.868-.013-1.703-2.782.605-3.369-1.343-3.369-1.343-.454-1.158-1.11-1.466-1.11-1.466-.908-.62.069-.608.069-.608 1.003.07 1.53 1.032 1.53 1.032.892 1.53 2.341 1.088 2.91.832.092-.647.35-1.088.636-1.338-2.22-.253-4.555-1.113-4.555-4.951 0-1.093.39-1.988 1.029-2.688-.103-.253-.446-1.272.098-2.65 0 0 .84-.27 2.75 1.026A9.564 9.564 0 0 1 12 6.844a9.59 9.59 0 0 1 2.504.337c1.909-1.296 2.747-1.027 2.747-1.027.546 1.379.202 2.398.1 2.651.64.7 1.028 1.595 1.028 2.688 0 3.848-2.339 4.695-4.566 4.943.359.309.678.92.678 1.855 0 1.338-.012 2.419-.012 2.747 0 .268.18.58.688.482A10.019 10.019 0 0 0 22 12.017C22 6.484 17.522 2 12 2Z"/></svg>
+        </a>
+        <button class="icon-btn menu-btn" id="menuBtn" type="button" aria-label="Toggle menu" aria-expanded="false" aria-controls="mainNav">
+          <svg class="icon icon-menu" aria-hidden="true"><use href="#i-menu"></use></svg>
+          <svg class="icon icon-close" aria-hidden="true"><use href="#i-close"></use></svg>
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <main id="top">
+    <section class="hero">
+      <div class="container hero-grid">
+        <div>
+          <div class="badge-row">
+            <span class="pill pill-accent"><span class="pulse-dot"></span>v0.3.2 &middot; Pure Lin [pure] &middot; 0 FFI</span>
+            <span class="pill">Lin &ge; 0.22.0 &middot; Apache-2.0</span>
+          </div>
+          <h1>Post-Quantum SSH-2 &amp; SFTP v3 in Pure Lin.</h1>
+          <p class="hero-lead">
+            RFC 4251&ndash;4254 SSH-2 client and Sans-IO protocol core for the <strong>Lin Programming Language</strong>:
+            default-on RFC 10042 <code>mlkem768x25519-sha256</code> hybrid PQ KEX, AEAD-only transport,
+            mandatory Fail-Closed <code>known_hosts</code>, zero-alloc SFTP v3, <code>MuxPool</code>, and <code>direct-tcpip</code> SSRF guard.
+          </p>
+          <div class="hero-actions">
+            <a class="btn primary" href="guides/pq-kex-sftp-mux/">PQ KEX &amp; SFTP Guide</a>
+            <a class="btn secondary" href="vs/openssh-russh-golang-crypto-ssh/">vs OpenSSH &amp; russh</a>
+            <button class="cmd-chip" type="button" data-copy="lin add lin-community/ssh">
+              <code>$ lin add lin-community/ssh</code>
+              <svg class="icon" aria-hidden="true"><use href="#i-copy"></use></svg>
+              <span>Copy</span>
+            </button>
+          </div>
+          <div class="kpi-strip">
+            <div class="kpi-card">
+              <div class="kpi-val">7.45 GB/s</div>
+              <div class="kpi-lbl">SFTP 4 KiB zero-alloc</div>
+            </div>
+            <div class="kpi-card">
+              <div class="kpi-val">236.9 MB/s</div>
+              <div class="kpi-lbl">AES-256-GCM 16 KiB (0 B)</div>
+            </div>
+            <div class="kpi-card">
+              <div class="kpi-val">RFC 10042</div>
+              <div class="kpi-lbl">ML-KEM-768 + X25519</div>
+            </div>
+            <div class="kpi-card">
+              <div class="kpi-val">0 FFI</div>
+              <div class="kpi-lbl">Single dep: pqc ^0.2.5</div>
+            </div>
+          </div>
+        </div>
+
+        <div class="code-win">
+          <div class="code-head">
+            <div class="code-dots"><span></span><span></span><span></span></div>
+            <span>quickstart.lin &middot; Fail-Closed SSH-2 + SFTP v3</span>
+            <button class="code-copy" type="button" data-copy-target="heroSnippet">
+              <svg class="icon" aria-hidden="true"><use href="#i-copy"></use></svg>
+              <span>Copy</span>
+            </button>
+          </div>
+          <pre class="code-pre" id="heroSnippet">import ssh
+
+fun Example(knownHostsText: String, seed: Array[U8, 32]) -> Unit ! ssh.SshError {
+	let kh = try ssh.KnownHosts.Parse(knownHostsText)
+	var client = try ssh.SshClient.Connect(ssh.SshClientConfig{
+		host: "127.0.0.1"
+		port: 22u16
+		username: "ops"
+		auth: .Ed25519(seed)
+		knownHosts: kh
+	})
+	defer { client.Close() }
+
+	let res = try client.Exec("uname -a")
+	Println(res.StdoutString())
+
+	var sftp = try client.OpenSftp()
+	try sftp.WriteFile(var client, "/srv/demo.txt", "hello ssh".Bytes())
+	let data = try sftp.ReadFile(var client, "/srv/demo.txt", 1048576)
+	sftp.Close(var client)
+	.Ok(.())
+}</pre>
+        </div>
+      </div>
+    </section>
+
+    <section class="section alt" id="configurator">
+      <div class="container">
+        <div class="sec-head">
+          <div class="eyebrow">Interactive Protocol Configurator</div>
+          <h2>SSH-2 Handshake, AEAD &amp; Subsystem Builder</h2>
+          <p>Toggle KEX policy, AEAD transport cipher, SFTP v3, <code>MuxPool</code> atomic writes, and RFC 4254 <code>direct-tcpip</code> SSRF validation to inspect security invariants and copy real Lin code.</p>
+        </div>
+        <div class="builder-grid">
+          <div class="panel">
+            <h3>1. Security &amp; Transport Profile</h3>
+            <div class="preset-row">
+              <button class="preset-btn active" type="button" data-ssh-preset="balanced">PQ-First Default</button>
+              <button class="preset-btn" type="button" data-ssh-preset="pqStrict">PQ-Only Hardened</button>
+              <button class="preset-btn" type="button" data-ssh-preset="chacha">ChaCha20 + Mux</button>
+              <button class="preset-btn" type="button" data-ssh-preset="classical">Classical X25519</button>
+            </div>
+            <div class="toggle-list">
+              <label class="toggle-item">
+                <div style="width:100%">
+                  <strong>Key Exchange (KEX)</strong>
+                  <span>RFC 10042 hybrid ML-KEM-768+X25519 or RFC 8731 Curve25519</span>
+                  <select id="optKex" style="margin-top:8px;width:100%;padding:7px 10px;border-radius:8px;border:1px solid var(--edge);background:var(--surface)">
+                    <option value="pq-first">mlkem768x25519-sha256 (PQ-first, curve25519 fallback)</option>
+                    <option value="pq-only">mlkem768x25519-sha256 (PQ-only strict)</option>
+                    <option value="x25519">curve25519-sha256 (classical fallback)</option>
+                  </select>
+                </div>
+              </label>
+              <label class="toggle-item">
+                <div style="width:100%">
+                  <strong>Transport AEAD Cipher</strong>
+                  <span>Tags verified via constant-time comparison before decryption</span>
+                  <select id="optCipher" style="margin-top:8px;width:100%;padding:7px 10px;border-radius:8px;border:1px solid var(--edge);background:var(--surface)">
+                    <option value="aes256-gcm">aes256-gcm@openssh.com (236.9 MB/s, 0 B/0a)</option>
+                    <option value="chacha20">chacha20-poly1305@openssh.com (112.6 MB/s, 0 B/0a)</option>
+                  </select>
+                </div>
+              </label>
+              <label class="toggle-item">
+                <input type="checkbox" id="optSftp" checked>
+                <div>
+                  <strong>SFTP v3 Subsystem</strong>
+                  <span>ReadFile/WriteFile/ReadDir/Stat + 7.45 GB/s zero-alloc frame codecs</span>
+                </div>
+              </label>
+              <label class="toggle-item">
+                <input type="checkbox" id="optMux">
+                <div>
+                  <strong>MuxPool + SHA-256 Atomic Writes</strong>
+                  <span>Bounded host slot tracking + temp-file read-back SHA-256 verification</span>
+                </div>
+              </label>
+              <label class="toggle-item">
+                <input type="checkbox" id="optSsrf" checked>
+                <div>
+                  <strong>RFC 4254 §7.2 SSRF Guard</strong>
+                  <span>Blocks port 0, obfuscated IPs, cloud metadata (169.254.0.0/16, fd00:ec2::254)</span>
+                </div>
+              </label>
+            </div>
+            <div class="posture-badges" id="sshPostureBadges"></div>
+          </div>
+
+          <div class="code-win">
+            <div class="code-head">
+              <div class="code-dots"><span></span><span></span><span></span></div>
+              <span>session.lin &middot; Generated Lin 0.22.0 snippet</span>
+              <button class="code-copy" type="button" data-copy-target="sshConfigOut">
+                <svg class="icon" aria-hidden="true"><use href="#i-copy"></use></svg>
+                <span>Copy</span>
+              </button>
+            </div>
+            <pre class="code-pre" id="sshConfigOut"></pre>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="section" id="protocol">
+      <div class="container">
+        <div class="sec-head">
+          <div class="eyebrow">Protocol &amp; Security Matrix</div>
+          <h2>Hardened by Default, Zero Blind TOFU</h2>
+          <p>Every cryptographic buffer is zeroized on teardown, every packet length is strictly bounded at <code>256 KiB</code>, and the Sans-IO core cross-compiles cleanly to <code>wasm32-wasi</code> and <code>js-none</code>.</p>
+        </div>
+        <div class="card-grid">
+          <article class="card">
+            <div class="card-icon"><svg class="icon"><use href="#i-lock"></use></svg></div>
+            <h3>RFC 10042 Hybrid PQ KEX</h3>
+            <p>Implements OpenSSH-compatible <code>mlkem768x25519-sha256</code> (<code>C_INIT</code> 1216 B, <code>S_REPLY</code> 1120 B, FIPS 203 implicit rejection) plus server helpers <code>BuildServerKexInit</code> and <code>CompleteServerHybridKex</code>.</p>
+            <div class="card-meta">src/kex_pq.lin &middot; pqc ^0.2.5</div>
+          </article>
+          <article class="card">
+            <div class="card-icon"><svg class="icon"><use href="#i-shield"></use></svg></div>
+            <h3>Fail-Closed <code>known_hosts</code></h3>
+            <p>Unknown hosts return <code>HostKeyUnknown</code>; altered keys return <code>HostKeyMismatch</code>. Rejects small-order Ed25519 host keys and low-order/all-zero X25519 shared secrets.</p>
+            <div class="card-meta">0 blind TOFU &middot; RFC 8709 Ed25519</div>
+          </article>
+          <article class="card">
+            <div class="card-icon"><svg class="icon"><use href="#i-bolt"></use></svg></div>
+            <h3>AEAD-Only &amp; Zero-Alloc Codecs</h3>
+            <p><code>aes256-gcm@openssh.com</code> (hardware-accelerated <code>std.crypto.AesGcm</code>) and 4-way SIMD <code>chacha20-poly1305@openssh.com</code> with scratch-reusing <code>EncodePacketWithScratch</code> / <code>DecodePacketInto</code>.</p>
+            <div class="card-meta">0 B / 0 allocs hot path</div>
+          </article>
+          <article class="card">
+            <div class="card-icon"><svg class="icon"><use href="#i-layers"></use></svg></div>
+            <h3>SFTP v3 &amp; <code>MuxPool</code></h3>
+            <p>Zero-alloc <code>EncodeSftpWriteInto</code> / <code>TryDecodeSftpFrameSpan</code>, thread-safe <code>MuxPool</code> slot limits, bounded <code>CapExecOutput</code>, and SHA-256 read-back <code>AtomicWriteVerifiedFile</code>.</p>
+            <div class="card-meta">7.45 GB/s SFTP 4 KiB frame</div>
+          </article>
+          <article class="card">
+            <div class="card-icon"><svg class="icon"><use href="#i-shield"></use></svg></div>
+            <h3>OpenSSH Config &amp; SSRF Guard</h3>
+            <p>First-match-wins <code>~/.ssh/config</code> parser (<code>*</code>/<code>?</code>/<code>!pattern</code>, <code>~</code> expansion) plus <code>ValidateForwardTarget</code> blocking cloud metadata endpoints and obfuscated numeric IPs.</p>
+            <div class="card-meta">RFC 4254 §7.2 direct-tcpip</div>
+          </article>
+          <article class="card">
+            <div class="card-icon"><svg class="icon"><use href="#i-bolt"></use></svg></div>
+            <h3>Grade-S Fault Regression Suite</h3>
+            <p><code>src/ssh_s_fault_test.lin</code> verifies corrupt packets, strict-KEX pre-NEWKEYS violations, tampered AEAD MACs with sequence preservation, 32-bit wraparound, and SFTP bounds under <code>--race</code> and <code>--ubsan</code>.</p>
+            <div class="card-meta">Lin 0.22.0 &middot; 0 unsafe leaks</div>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <section class="section alt" id="benchmarks">
+      <div class="container">
+        <div class="sec-head">
+          <div class="eyebrow">Verified Lin 0.22.0 Benchmarks</div>
+          <h2>Zero-Allocation Transport &amp; SFTP Throughput</h2>
+          <p>Measured with <code>lin bench --opt speed --samples 5 --time 200ms .</code> on <code>aarch64-macos</code> (<code>Lin 0.22.0</code>, <code>ssh 0.3.2</code>). Zero C FFI.</p>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Benchmark</th>
+                <th>Median (0.3.2)</th>
+                <th>Throughput</th>
+                <th>B/op</th>
+                <th>Allocs/op</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr><td><code>BenchSftpWriteFrameInto4KB</code> (zero-alloc)</td><td><strong>512.0 ns</strong></td><td><strong>7.45 GB/s</strong></td><td><strong>0 B</strong></td><td><strong>0</strong></td></tr>
+              <tr><td><code>BenchSftpWriteFrame4KB</code></td><td>3.9 &mu;s</td><td>989.8 MB/s</td><td>8.1 KB</td><td>4</td></tr>
+              <tr><td><code>BenchAes256GcmPacketInto16KB</code> (zero-alloc)</td><td><strong>66.0 &mu;s</strong></td><td><strong>236.9 MB/s</strong></td><td><strong>0 B</strong></td><td><strong>0</strong></td></tr>
+              <tr><td><code>BenchAes256GcmPacket16KB</code></td><td>85.3 &mu;s</td><td>183.2 MB/s</td><td>64.3 KB</td><td>8</td></tr>
+              <tr><td><code>BenchAes256GcmPacketInto1KB</code> (zero-alloc)</td><td><strong>5.8 &mu;s</strong></td><td><strong>169.8 MB/s</strong></td><td><strong>0 B</strong></td><td><strong>0</strong></td></tr>
+              <tr><td><code>BenchAes256GcmPacket1KB</code></td><td>10.3 &mu;s</td><td>95.2 MB/s</td><td>4.9 KB</td><td>8</td></tr>
+              <tr><td><code>BenchChaCha20Poly1305PacketInto16KB</code> (zero-alloc)</td><td><strong>138.7 &mu;s</strong></td><td><strong>112.6 MB/s</strong></td><td><strong>0 B</strong></td><td><strong>0</strong></td></tr>
+              <tr><td><code>BenchChaCha20Poly1305Packet16KB</code></td><td>210.2 &mu;s</td><td>74.3 MB/s</td><td>64.3 KB</td><td>8</td></tr>
+              <tr><td><code>BenchChaCha20Poly1305PacketInto1KB</code> (zero-alloc)</td><td><strong>17.2 &mu;s</strong></td><td><strong>56.8 MB/s</strong></td><td><strong>0 B</strong></td><td><strong>0</strong></td></tr>
+              <tr><td><code>BenchChaCha20Poly1305Packet1KB</code></td><td>19.3 &mu;s</td><td>50.6 MB/s</td><td>4.9 KB</td><td>8</td></tr>
+              <tr><td><code>BenchWireKexInitRoundTrip</code></td><td>5.7 &mu;s</td><td>&mdash;</td><td>2.0 KB</td><td>32</td></tr>
+            </tbody>
+          </table>
+        </div>
+        <div class="callout">
+          <strong>Honest Scope Notes:</strong> <code>ssh 0.3.2</code> is an SSH-2 client &amp; Sans-IO protocol core (with server-side PQ KEX helpers for pure-Lin servers such as Bastion). Legacy non-AEAD CBC/HMAC ciphers, DSA/SHA-1 keys, and blind TOFU are intentionally excluded.
+        </div>
+      </div>
+    </section>
+
+    <section class="section">
+      <div class="container">
+        <div class="sec-head">
+          <div class="eyebrow">Deep Dives</div>
+          <h2>Architecture Comparisons &amp; Production Guides</h2>
+        </div>
+        <div class="link-cards">
+          <a class="link-card" href="vs/openssh-russh-golang-crypto-ssh/">
+            <div>
+              <h3>ssh vs OpenSSH, russh &amp; golang.org/x/crypto/ssh</h3>
+              <p>Honest architectural comparison across FFI surface, RFC 10042 PQ KEX defaults, Fail-Closed known_hosts, zero-alloc SFTP framing, and cross-target portability.</p>
+            </div>
+            <span class="link-card-cta">Read comparison <svg class="icon"><use href="#i-arrow"></use></svg></span>
+          </a>
+          <a class="link-card" href="guides/pq-kex-sftp-mux/">
+            <div>
+              <h3>Guide: Hybrid PQ KEX, SFTP v3, MuxPool &amp; SSRF Guard</h3>
+              <p>Step-by-step Lin 0.22.0 recipes for PQ-only SSH-2 handshakes, zero-alloc packet/SFTP framing, ~/.ssh/config loading, atomic SHA-256 writes, and safe port forwarding.</p>
+            </div>
+            <span class="link-card-cta">Open guide <svg class="icon"><use href="#i-arrow"></use></svg></span>
+          </a>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container">
+      <div class="footer-grid">
+        <div class="footer-col">
+          <a class="brand" href="#top" style="margin-bottom:10px">
+            <img class="brand-logo" src="assets/ssh.svg" width="26" height="26" alt="">
+            <span class="brand-word">ssh 0.3.2</span>
+          </a>
+          <p>Pure-Lin RFC 4251&ndash;4254 SSH-2 &amp; RFC 10042 hybrid PQ KEX library for the Lin Programming Language.</p>
+        </div>
+        <div class="footer-col">
+          <h4>Documentation</h4>
+          <ul>
+            <li><a href="zh/">中文首页</a></li>
+            <li><a href="vs/openssh-russh-golang-crypto-ssh/">vs OpenSSH / russh / Go</a></li>
+            <li><a href="guides/pq-kex-sftp-mux/">PQ KEX &amp; SFTP Guide</a></li>
+            <li><a href="llms.txt">llms.txt</a></li>
+          </ul>
+        </div>
+        <div class="footer-col">
+          <h4>Lin Forest Ecosystem</h4>
+          <ul>
+            <li><a href="https://lin-community.github.io/grove/" target="_blank" rel="noopener noreferrer">Grove</a></li>
+            <li><a href="https://lin-community.github.io/arbor/" target="_blank" rel="noopener noreferrer">Arbor</a></li>
+            <li><a href="https://lin-community.github.io/acorn/" target="_blank" rel="noopener noreferrer">Acorn</a></li>
+            <li><a href="https://lin-community.github.io/bastion/" target="_blank" rel="noopener noreferrer">Bastion</a></li>
+          </ul>
+        </div>
+        <div class="footer-col">
+          <h4>Links</h4>
+          <ul>
+            <li><a href="https://github.com/lin-community/ssh" target="_blank" rel="noopener noreferrer">GitHub Repository</a></li>
+            <li><a href="https://github.com/lin-community/pqc" target="_blank" rel="noopener noreferrer">lin-community/pqc</a></li>
+            <li><a href="https://linlang-dev.github.io/packages/" target="_blank" rel="noopener noreferrer">Lin Packages</a></li>
+            <li><a href="https://github.com/linlang-dev/lin" target="_blank" rel="noopener noreferrer">Lin Language</a></li>
+          </ul>
+        </div>
+      </div>
+      <div class="footer-bottom">
+        <span>Apache-2.0 &middot; Lin &ge; 0.22.0 &middot; 100% Pure Lin ([pure], 0 FFI)</span>
+        <span>https://lin-community.github.io/ssh/</span>
+      </div>
+    </div>
+  </footer>
+  <script src="index.js"></script>
+</body>
+</html>

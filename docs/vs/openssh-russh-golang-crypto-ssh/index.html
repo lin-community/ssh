@@ -1,0 +1,178 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>ssh 0.3.2 vs OpenSSH, russh &amp; golang.org/x/crypto/ssh · Lin Programming Language</title>
+  <meta name="description" content="Honest technical comparison of lin-community/ssh 0.3.2 (Lin Programming Language) vs OpenSSH, russh (Rust), and golang.org/x/crypto/ssh (Go): pure-Lin 0-FFI boundary, RFC 10042 PQ KEX, Fail-Closed known_hosts, and zero-alloc SFTP v3.">
+  <link rel="canonical" href="https://lin-community.github.io/ssh/vs/openssh-russh-golang-crypto-ssh/">
+  <link rel="alternate" hreflang="en" href="https://lin-community.github.io/ssh/vs/openssh-russh-golang-crypto-ssh/">
+  <link rel="alternate" hreflang="x-default" href="https://lin-community.github.io/ssh/vs/openssh-russh-golang-crypto-ssh/">
+  <link rel="alternate" type="text/plain" title="LLMs.txt" href="../../llms.txt">
+  <meta property="og:type" content="article">
+  <meta property="og:site_name" content="ssh · Lin Programming Language">
+  <meta property="og:title" content="ssh 0.3.2 vs OpenSSH, russh &amp; golang.org/x/crypto/ssh">
+  <meta property="og:description" content="Compare pure-Lin ssh 0.3.2 against OpenSSH, russh, and golang.org/x/crypto/ssh on FFI surface, PQ KEX, security defaults, and zero-alloc transport/SFTP.">
+  <meta property="og:url" content="https://lin-community.github.io/ssh/vs/openssh-russh-golang-crypto-ssh/">
+  <meta property="og:image" content="https://lin-community.github.io/ssh/assets/og-card.png">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="ssh 0.3.2 vs OpenSSH, russh &amp; golang.org/x/crypto/ssh">
+  <meta name="twitter:description" content="Pure-Lin SSH-2 vs OpenSSH, russh, and Go crypto/ssh.">
+  <meta name="twitter:image" content="https://lin-community.github.io/ssh/assets/og-card.png">
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@type": "TechArticle",
+    "headline": "ssh 0.3.2 vs OpenSSH, russh, and golang.org/x/crypto/ssh",
+    "description": "Technical comparison of lin-community/ssh 0.3.2 for the Lin Programming Language against OpenSSH, russh, and golang.org/x/crypto/ssh.",
+    "url": "https://lin-community.github.io/ssh/vs/openssh-russh-golang-crypto-ssh/",
+    "about": {
+      "@type": "SoftwareApplication",
+      "name": "ssh",
+      "softwareVersion": "0.3.2",
+      "programmingLanguage": "Lin",
+      "license": "https://www.apache.org/licenses/LICENSE-2.0",
+      "codeRepository": "https://github.com/lin-community/ssh",
+      "url": "https://lin-community.github.io/ssh/"
+    }
+  }
+  </script>
+  <link rel="icon" type="image/svg+xml" href="../../assets/ssh.svg">
+  <script>
+    (() => {
+      const root = document.documentElement;
+      let theme = matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+      try {
+        const saved = localStorage.getItem("lin-doc-theme");
+        if (saved === "light" || saved === "dark") theme = saved;
+      } catch {}
+      root.dataset.theme = theme;
+    })();
+  </script>
+  <link rel="stylesheet" href="../../index.css">
+</head>
+<body>
+  <header class="site-header">
+    <div class="container header-inner">
+      <a class="brand" href="../../">
+        <img class="brand-logo" src="../../assets/ssh.svg" width="30" height="30" alt="">
+        <span class="brand-word">ssh</span>
+        <span class="brand-ver">v0.3.2</span>
+      </a>
+      <nav class="main-nav" aria-label="Primary">
+        <a href="../../">Home</a>
+        <a href="../../zh/">中文</a>
+        <a href="../../guides/pq-kex-sftp-mux/">Guide</a>
+        <a href="../../llms.txt">llms.txt</a>
+      </nav>
+    </div>
+  </header>
+
+  <main class="subpage-main">
+    <div class="container">
+      <article class="subpage-article">
+        <div class="subpage-crumb">
+          <a href="../../">ssh</a><span>/</span><span>Comparison</span>
+        </div>
+        <h1>ssh 0.3.2 vs OpenSSH, russh &amp; golang.org/x/crypto/ssh</h1>
+        <p class="subpage-lead">
+          <code>lin-community/ssh 0.3.2</code> is a pure-Lin RFC 4251&ndash;4254 SSH-2 client and Sans-IO protocol stack for the
+          <strong>Lin Programming Language</strong>. Below is an honest, source-grounded comparison with OpenSSH, Rust&apos;s <code>russh</code>, and Go&apos;s <code>golang.org/x/crypto/ssh</code>.
+        </p>
+
+        <h2>Architecture &amp; Security Matrix</h2>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Dimension</th>
+                <th>lin-community/ssh 0.3.2</th>
+                <th>OpenSSH (C)</th>
+                <th>russh (Rust)</th>
+                <th>golang.org/x/crypto/ssh</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><strong>FFI / C Surface</strong></td>
+                <td><strong>0 FFI ([pure])</strong>; single pure-Lin dep <code>pqc ^0.2.5</code></td>
+                <td>C codebase + OpenSSL/LibreSSL libcrypto</td>
+                <td>Async Rust (Tokio) + crypto crates (optional C/asm)</td>
+                <td>Pure Go library</td>
+              </tr>
+              <tr>
+                <td><strong>Post-Quantum KEX</strong></td>
+                <td><strong>Default PQ-first</strong> RFC 10042 <code>mlkem768x25519-sha256</code> + <code>curve25519-sha256</code> fallback</td>
+                <td>Default PQ-first <code>mlkem768x25519-sha256</code> in modern OpenSSH</td>
+                <td>Supported via PQ extensions / modern releases</td>
+                <td>Supported in recent Go <code>x/crypto/ssh</code> releases</td>
+              </tr>
+              <tr>
+                <td><strong>Host-Key Verification</strong></td>
+                <td><strong>Mandatory Fail-Closed <code>known_hosts</code></strong> (no blind TOFU option)</td>
+                <td>Configurable (<code>StrictHostKeyChecking</code>)</td>
+                <td>Callback-based <code>check_server_key</code></td>
+                <td>Callback-based (<code>InsecureIgnoreHostKey</code> exists)</td>
+              </tr>
+              <tr>
+                <td><strong>Cipher Policy</strong></td>
+                <td>Modern AEAD-only (<code>aes256-gcm@openssh.com</code>, <code>chacha20-poly1305@openssh.com</code>)</td>
+                <td>Broad legacy + modern ciphers</td>
+                <td>Configurable AEAD &amp; CTR ciphers</td>
+                <td>Configurable AEAD &amp; CTR ciphers</td>
+              </tr>
+              <tr>
+                <td><strong>Sans-IO / WASI</strong></td>
+                <td>Core protocol, AEAD, KEX, SFTP &amp; config compile cleanly to <code>wasm32-wasi</code> &amp; <code>js-none</code></td>
+                <td>POSIX/Win32 native CLI/daemon</td>
+                <td>Tokio async runtime focused</td>
+                <td><code>net.Conn</code> synchronous goroutines</td>
+              </tr>
+              <tr>
+                <td><strong>SFTP &amp; Port Forward Guard</strong></td>
+                <td>Built-in SFTP v3 (<code>7.45 GB/s</code> zero-alloc), <code>MuxPool</code>, SHA-256 atomic writes, Fail-Closed SSRF guard</td>
+                <td>Separate <code>sftp</code> binary; manual firewall/PermitOpen rules</td>
+                <td>External <code>russh-sftp</code> crate</td>
+                <td>External <code>pkg/sftp</code> module</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <h2>Honest Tradeoffs &amp; When to Choose Each</h2>
+        <ul>
+          <li><strong>Choose <code>lin-community/ssh 0.3.2</code></strong> when building pure-Lin infrastructure tools, zero-FFI automation clients, Bastion hosts, or WASI/Sans-IO protocol engines that require modern AEAD-only transport, RFC 10042 hybrid PQ KEX by default, and mandatory Fail-Closed host verification.</li>
+          <li><strong>Choose OpenSSH</strong> when you need an interactive CLI/daemon with decades of legacy device compatibility (RSA/CBC/Kerberos/GSSAPI, FIDO2 hardware tokens, ControlMaster Unix sockets).</li>
+          <li><strong>Choose <code>russh</code> or <code>golang.org/x/crypto/ssh</code></strong> when your application is already written in Rust or Go and needs native integration with Tokio or Go&apos;s standard networking ecosystem.</li>
+        </ul>
+
+        <h2>Verified <code>ssh 0.3.2</code> Numbers (<code>Lin 0.22.0 --opt speed</code>)</h2>
+        <ul>
+          <li><code>BenchSftpWriteFrameInto4KB</code> (zero-alloc): <strong>512.0 ns</strong> (<strong>7.45 GB/s</strong>, <code>0 B / 0 allocs</code>)</li>
+          <li><code>BenchAes256GcmPacketInto16KB</code> (zero-alloc): <strong>66.0 &mu;s</strong> (<strong>236.9 MB/s</strong>, <code>0 B / 0 allocs</code>)</li>
+          <li><code>BenchChaCha20Poly1305PacketInto16KB</code> (zero-alloc): <strong>138.7 &mu;s</strong> (<strong>112.6 MB/s</strong>, <code>0 B / 0 allocs</code>)</li>
+          <li><code>BenchWireKexInitRoundTrip</code>: <strong>5.7 &mu;s</strong> (<code>2.0 KB / 32 allocs</code>)</li>
+        </ul>
+      </article>
+    </div>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container">
+      <div class="footer-bottom" style="margin-top:0;border-top:0;padding-top:0">
+        <span>ssh 0.3.2 &middot; Apache-2.0 &middot; Lin &ge; 0.22.0</span>
+        <span>
+          <a href="../../">Home</a> &middot;
+          <a href="../../zh/">中文</a> &middot;
+          <a href="../../guides/pq-kex-sftp-mux/">Guide</a> &middot;
+          <a href="../../llms.txt">llms.txt</a> &middot;
+          <a href="https://lin-community.github.io/grove/" target="_blank" rel="noopener noreferrer">Grove</a> &middot;
+          <a href="https://github.com/linlang-dev/lin" target="_blank" rel="noopener noreferrer">Lin</a>
+        </span>
+      </div>
+    </div>
+  </footer>
+</body>
+</html>

@@ -1,0 +1,68 @@
+# ssh 0.3.2 — Pure-Lin RFC 4251-4254 SSH-2 & RFC 10042 Hybrid PQ KEX Library
+
+> Official site: https://lin-community.github.io/ssh/
+> Repository: https://github.com/lin-community/ssh
+> License: Apache-2.0 | Requires Lin >= 0.22.0 | Pure Lin (single dep: lin-community/pqc ^0.2.5, 0 FFI)
+
+## Overview
+Pure-Lin RFC 4251-4254 SSH-2 client & Sans-IO protocol stack featuring:
+- RFC 10042 `mlkem768x25519-sha256` hybrid post-quantum key exchange (default PQ-first via `lin-community/pqc ^0.2.5`, `C_INIT` 1216 B, `S_REPLY` 1120 B, FIPS 203 implicit rejection) + `curve25519-sha256` fallback.
+- Server-side PQ helpers: `BuildServerKexInit`, `CompleteServerHybridKex`.
+- Modern AEAD-only transport: `aes256-gcm@openssh.com` (`std.crypto.AesGcm`) and `chacha20-poly1305@openssh.com` (4-way `core.simd.U32x4` constant-time ARX + 26-bit limb Poly1305).
+- Mandatory Fail-Closed `known_hosts`: unknown hosts return `SshErrorKind.HostKeyUnknown`; mismatched host keys return `SshErrorKind.HostKeyMismatch` (no blind TOFU).
+- Zero-allocation transport & SFTP v3 codecs: `SshTransport.EncodePacketWithScratch`, `DecodePacketInto`, `EncodeSftpWriteInto`, `TryDecodeSftpFrameSpan` (`SftpFrameSpan`).
+- Multiplexed session channels (`Exec`, `ExecWithEnv`), SFTP v3 (`ReadFile`, `WriteFile`, `ReadDir`, `Stat`, `Mkdir`, `Remove`), OpenSSH `~/.ssh/config` (`ParseSshConfig`, `LoadSshConfig`, `SshConfig.ResolveHost`), thread-safe `MuxPool`, `AtomicWriteVerifiedFile`, and RFC 4254 §7.2 `direct-tcpip` port forwarding with Fail-Closed `ValidateForwardTarget` SSRF guard.
+- Cross-target Sans-IO core: `native`, `x86_64-linux`, `wasm32-wasi`, `js-none`; TCP I/O gated with `@file:When(BuildTarget.HAS_NET)`.
+
+## Installation
+```toml
+[dependencies]
+"lin-community/ssh" = "^0.3.2"
+```
+
+## Quickstart (Lin 0.22.0)
+```lin
+import ssh
+
+fun Example(knownHostsText: String, clientEd25519Seed: Array[U8, 32]) -> Unit ! ssh.SshError {
+	let kh = try ssh.KnownHosts.Parse(knownHostsText)
+	var client = try ssh.SshClient.Connect(ssh.SshClientConfig{
+		host: "127.0.0.1"
+		port: 22u16
+		username: "ops"
+		auth: .Ed25519(clientEd25519Seed)
+		knownHosts: kh
+	})
+	defer {
+		client.Close()
+	}
+	let res = try client.Exec("uname -a")
+	Println(res.StdoutString())
+	var sftp = try client.OpenSftp()
+	try sftp.WriteFile(var client, "/srv/demo.txt", "hello ssh".Bytes())
+	let data = try sftp.ReadFile(var client, "/srv/demo.txt", 1048576)
+	Println(String.FromBytes(data.AsSlice()))
+	sftp.Close(var client)
+	.Ok(.())
+}
+```
+
+## Verified Benchmarks (`Lin 0.22.0`, `--opt speed --samples 5 --time 200ms`, `aarch64-macos`)
+- `BenchSftpWriteFrameInto4KB` (zero-alloc): `512.0 ns` | `7.45 GB/s` | `0 B / 0 allocs`
+- `BenchSftpWriteFrame4KB`: `3.9 us` | `989.8 MB/s` | `8.1 KB / 4 allocs`
+- `BenchAes256GcmPacketInto16KB` (zero-alloc): `66.0 us` | `236.9 MB/s` | `0 B / 0 allocs`
+- `BenchAes256GcmPacketInto1KB` (zero-alloc): `5.8 us` | `169.8 MB/s` | `0 B / 0 allocs`
+- `BenchChaCha20Poly1305PacketInto16KB` (zero-alloc): `138.7 us` | `112.6 MB/s` | `0 B / 0 allocs`
+- `BenchChaCha20Poly1305PacketInto1KB` (zero-alloc): `17.2 us` | `56.8 MB/s` | `0 B / 0 allocs`
+- `BenchWireKexInitRoundTrip`: `5.7 us` | `2.0 KB / 32 allocs`
+
+## Key Limits & Security Invariants
+- `MAX_SSH_PACKET_BYTES = 256 KiB`, `MAX_SFTP_PACKET_BYTES = 256 KiB`.
+- Ephemeral scalars, hybrid decapsulation keys, shared secrets, auth buffers, and AEAD states are zeroized via `std.crypto.Zeroize()`.
+- `ValidateForwardTarget` blocks port `0`, control chars, obfuscated numeric IPs, and cloud metadata endpoints (`169.254.0.0/16`, `100.100.100.200`, `fd00:ec2::254`, `fe80::/10`, `metadata.google.internal`).
+
+## Pages
+- Home (EN): https://lin-community.github.io/ssh/
+- Home (ZH): https://lin-community.github.io/ssh/zh/
+- Comparison: https://lin-community.github.io/ssh/vs/openssh-russh-golang-crypto-ssh/
+- Guide: https://lin-community.github.io/ssh/guides/pq-kex-sftp-mux/

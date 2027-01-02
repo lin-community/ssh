@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
+  <url>
+    <loc>https://lin-community.github.io/ssh/</loc>
+    <priority>1.0</priority>
+  </url>
+  <url>
+    <loc>https://lin-community.github.io/ssh/zh/</loc>
+    <priority>0.95</priority>
+  </url>
+  <url>
+    <loc>https://lin-community.github.io/ssh/vs/openssh-russh-golang-crypto-ssh/</loc>
+    <priority>0.85</priority>
+  </url>
+  <url>
+    <loc>https://lin-community.github.io/ssh/guides/pq-kex-sftp-mux/</loc>
+    <priority>0.85</priority>
+  </url>
+  <url>
+    <loc>https://lin-community.github.io/ssh/llms.txt</loc>
+    <priority>0.8</priority>
+  </url>
+</urlset>
