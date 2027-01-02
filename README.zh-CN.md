@@ -15,6 +15,10 @@
 - **敏感内存清零**：临时标量、混合解封装私钥、共享密钥、派生密钥缓冲、认证报文与 AEAD 密钥表在关闭或作用域结束时显式调用 `std.crypto.Zeroize()` / `.Zeroize()` 清零。
 - **有界防炸弹解码**：全部线协议解析采用无溢出减法边界与硬上限（`MAX_SSH_PACKET_BYTES = 256 KiB`、`MAX_SFTP_PACKET_BYTES = 256 KiB`）。
 
+## `0.3.2` 新增特性
+
+- **S 级安全与故障注入回归测试套件（`src/ssh_s_fault_test.lin`）**：新增永久负向与对抗回归测试，覆盖畸形二进制封包（超限长度、非法填充长度、截断/超长帧、strict-KEX `NEWKEYS` 前违规报文）、`aes256-gcm@openssh.com` 与 `chacha20-poly1305@openssh.com` MAC 标签篡改拒绝与序号零污染恢复、序号失步与 32 位回绕、认证失败/Ed25519 小阶点公钥/篡改签名与 PQ-KEX 密文拦截、通道限制（未知通道 ID、异常 EOF/关闭、`direct-tcpip` 端口溢出、SSRF 拦截、`MuxPool` 上限）以及畸形 SFTP 帧/句柄/路径边界。全量通过 `Lin 0.22.0` 默认、`--opt speed`、`--race` 与 `--ubsan` 验证。
+
 ## `0.3.0` 新增特性
 
 - **RFC 10042 混合后量子 KEX（`src/kex_pq.lin`）**：接入 `lin-community/pqc ^0.2.5`，完整实现兼容 OpenSSH 的 `mlkem768x25519-sha256`（`C_INIT` 1216 B、`S_REPLY` 1120 B、`K = SHA-256(ML-KEM-768 ss || X25519 ss)`、交换哈希与 KDF 严格采用 SSH `string(K)`）。`SshClient.Connect` 默认 PQ 优先并自动回退 `curve25519-sha256`；传入 `preferredKexAlgs: [ssh.KEX_ALG_MLKEM768_X25519]` 可强制仅允许后量子 KEX。`BuildDefaultKexInit` 保持古典-only 兼容旧调用方。
@@ -59,23 +63,21 @@ fun Example(knownHostsText: String, clientEd25519Seed: Array[U8, 32]) -> Unit ! 
 
 ## 性能基准（Benchmarks）
 
-在 Apple M6（`aarch64-macos`，`Lin 0.22.0-rc.1`）下使用 `lin bench . --samples 5 --time 200ms` 实测，对比 `0.1.1` 基线与 `0.1.2`（4 路 `core.simd.U32x4` 常数时间 OpenSSH ChaCha20、零 GC pin 大端 `wire.lin`、单遍 SFTP 封帧与零分配 `*Into` / span 编解码）：
+在 `aarch64-macos`（`Lin 0.22.0`，`ssh 0.3.2`）下使用 `lin bench --opt speed --samples 5 --time 200ms .` 实测：
 
-| 基准项 | `0.1.1` 中位数 | `0.1.2` 中位数 | `0.1.2` 吞吐 | `0.1.2` 分配 | 加速比 |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| `BenchChaCha20Poly1305Packet1KB` | `45.4 us` | `16.2 us` | `60.3 MB/s` | `4.9 KB / 8` | `2.80×` |
-| `BenchChaCha20Poly1305PacketInto1KB`（零分配） | `45.4 us`* | `15.0 us` | `65.1 MB/s` | `0 B / 0` | `3.03×` |
-| `BenchChaCha20Poly1305Packet16KB` | `581.9 us` | `123.5 us` | `126.5 MB/s` | `64.3 KB / 8` | `4.71×` |
-| `BenchChaCha20Poly1305PacketInto16KB`（零分配） | `581.9 us`* | `111.4 us` | `140.3 MB/s` | `0 B / 0` | `5.22×` |
-| `BenchAes256GcmPacket1KB` | `6.1 us` | `6.2 us` | `158.6 MB/s` | `4.9 KB / 8` | `0.98×` |
-| `BenchAes256GcmPacketInto1KB`（零分配） | `6.1 us`* | `5.2 us` | `189.1 MB/s` | `0 B / 0` | `1.17×` |
-| `BenchAes256GcmPacket16KB` | `61.2 us` | `63.4 us` | `246.6 MB/s` | `64.3 KB / 8` | `0.97×` |
-| `BenchAes256GcmPacketInto16KB`（零分配） | `61.2 us`* | `59.9 us` | `260.8 MB/s` | `0 B / 0` | `1.02×` |
-| `BenchWireKexInitRoundTrip` | `5.5 us` | `5.1 us` | `-` | `2.0 KB / 32` | `1.08×` |
-| `BenchSftpWriteFrame4KB` | `2.8 us` | `2.0 us` | `1.92 GB/s` | `8.1 KB / 4` | `1.40×` |
-| `BenchSftpWriteFrameInto4KB`（零分配） | `2.8 us`* | `364.8 ns` | `10.46 GB/s` | `0 B / 0` | `7.68×` |
-
-*\*与 `0.1.1` 同负载大小的分配式往返基线对比。*
+| 基准项 | 中位数（`0.3.2`） | 吞吐 | B/op | 分配次数 |
+| --- | ---: | ---: | ---: | ---: |
+| `BenchAes256GcmPacket1KB` | `10.3 us` | `95.2 MB/s` | `4.9 KB` | `8` |
+| `BenchAes256GcmPacketInto1KB`（零分配） | `5.8 us` | `169.8 MB/s` | `0 B` | `0` |
+| `BenchAes256GcmPacket16KB` | `85.3 us` | `183.2 MB/s` | `64.3 KB` | `8` |
+| `BenchAes256GcmPacketInto16KB`（零分配） | `66.0 us` | `236.9 MB/s` | `0 B` | `0` |
+| `BenchChaCha20Poly1305Packet1KB` | `19.3 us` | `50.6 MB/s` | `4.9 KB` | `8` |
+| `BenchChaCha20Poly1305PacketInto1KB`（零分配） | `17.2 us` | `56.8 MB/s` | `0 B` | `0` |
+| `BenchChaCha20Poly1305Packet16KB` | `210.2 us` | `74.3 MB/s` | `64.3 KB` | `8` |
+| `BenchChaCha20Poly1305PacketInto16KB`（零分配） | `138.7 us` | `112.6 MB/s` | `0 B` | `0` |
+| `BenchWireKexInitRoundTrip` | `5.7 us` | `-` | `2.0 KB` | `32` |
+| `BenchSftpWriteFrame4KB` | `3.9 us` | `989.8 MB/s` | `8.1 KB` | `4` |
+| `BenchSftpWriteFrameInto4KB`（零分配） | `512.0 ns` | `7.45 GB/s` | `0 B` | `0` |
 
 ## 许可证
 

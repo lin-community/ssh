@@ -1,0 +1,537 @@
+//! Permanent Grade-S security, negative, and fault-injection regression tests for `ssh`.
+//!
+//! Covers:
+//! 1. Corrupt binary packet framing (bad length > max, bad padding length, truncated/overlong frames)
+//! 2. Tampered AEAD (`aes256-gcm@openssh.com` & `chacha20-poly1305@openssh.com`) MAC tag & seq desync
+//! 3. Auth failure, rejected userauth, invalid public key, and invalid signature rejection (classical & PQ)
+//! 4. Channel limits (unknown channel id, excessive window/packet/port, unexpected close/EOF, MuxPool cap)
+//! 5. Malformed SFTP packets, invalid handles, oversized attributes, and path-traversal/status boundaries
+
+@file:When(BuildTarget.IS_TEST && BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+
+import std.crypto
+import std.net
+import std.testing
+
+struct FaultAeadPair {
+	tx: SshTransport
+	rx: SshTransport
+}
+
+fun FaultSeed(base: U8) -> Array[U8, 32] {
+	var out: Array[U8, 32] = Array.Zero()
+	var i: I64 = 0
+	for i < 32 {
+		out[i] = (base as U32 + i as U32 * 11u32 & 0xFFu32) as U8
+		i += 1
+	}
+	out
+}
+
+fun MakeFaultAeadPair(suite: CipherSuite) -> FaultAeadPair {
+	let key = List[U8].WithCapacity(suite.KeyLen())
+	var i: I64 = 0
+	for i < suite.KeyLen() {
+		key.Push((i * 5 + 9 & 0xFF) as U8)
+		i += 1
+	}
+	let iv = List[U8].WithCapacity(suite.IvLen())
+	i = 0
+	for i < suite.IvLen() {
+		iv.Push((i * 7 + 3 & 0xFF) as U8)
+		i += 1
+	}
+	var tx = SshTransport.New()
+	var rx = SshTransport.New()
+	tx.ActivateSendCipher(MustOk(SshAead.New(suite, key.AsSlice(), iv.AsSlice())))
+	rx.ActivateRecvCipher(MustOk(SshAead.New(suite, key.AsSlice(), iv.AsSlice())))
+	FaultAeadPair{ tx: tx; rx: rx }
+}
+
+fun RepeatByteStr(ch: U8, count: I64) -> String {
+	let buf = List[U8].WithCapacity(count)
+	var i: I64 = 0
+	for i < count {
+		buf.Push(ch)
+		i += 1
+	}
+	String.FromBytes(buf.AsSlice())
+}
+
+fun ExpectErrKind[T](t: ^testing.Test, res: T ! SshError, want: SshErrorKind, label: String) {
+	match res {
+		.Ok(_) => t.Fail("expected " + want.Name() + " for " + label)
+		.Err(e) => ExpectSshErrKind(t, e, want, label)
+	}
+}
+
+@Test
+fun TestSFaultCorruptBinaryPacketFraming(t: ^testing.Test) {
+	ExpectErrKind(t, SshTransport.WithMaxPacketBytes(63), .InvalidInput, "maxPacketBytes=63")
+	ExpectErrKind(t, SshTransport.WithMaxPacketBytes(MAX_SSH_PACKET_BYTES + 1), .InvalidInput, "maxPacketBytes>MAX")
+	var tr = MustOk(SshTransport.WithMaxPacketBytes(1024))
+	let short3: Slice[U8] = [0u8, 0u8, 0u8]
+	t.Equal(MustOk(tr.PeekWireFrameLength(short3)), 0)
+
+	let badLens: List[U32] = [0u32, 4u32, 1025u32, (MAX_SSH_PACKET_BYTES + 1) as U32, 0xFFFFFFFFu32]
+	for bl in badLens {
+		let hdr: List[U8] = []
+		AppendU32BE(hdr, bl)
+		ExpectErrKind(t, tr.PeekWireFrameLength(hdr.AsSlice()), .LimitExceeded, "bad pktLen")
+	}
+
+	let empty: Slice[U8] = []
+	let outBuf: List[U8] = []
+	let scratch: List[U8] = []
+	ExpectErrKind(t, tr.EncodePacket(empty), .InvalidInput, "empty payload")
+	ExpectErrKind(t, tr.EncodePacketWithScratch(outBuf, scratch, empty), .InvalidInput, "empty scratch")
+	let big = RepeatByteStr(b'A', 1000)
+	ExpectErrKind(t, tr.EncodePacket(big.Bytes()), .LimitExceeded, "oversized payload")
+
+	let sample: Slice[U8] = [SSH_MSG_SERVICE_REQUEST, 1u8, 2u8, 3u8, 4u8]
+	let wire = MustOk(tr.EncodePacket(sample))
+	ExpectErrKind(t, tr.DecodePacket(wire.AsSlice()[0..wire.Len() - 1]), .Protocol, "truncated packet")
+	ExpectErrKind(t, tr.DecodePacketInto(outBuf, scratch, wire.AsSlice()[0..4]), .Protocol, "header-only Into")
+	let overlong = List[U8].WithCapacity(wire.Len() + 1)
+	overlong.AppendSlice(wire.AsSlice())
+	overlong.Push(0xEEu8)
+	ExpectErrKind(t, tr.DecodePacket(overlong.AsSlice()), .Protocol, "overlong frame")
+
+	let badPads: List[U8] = [0u8, 3u8, 7u8, 8u8, 255u8]
+	for bp in badPads {
+		let frame: List[U8] = [0u8, 0u8, 0u8, 8u8, bp, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8]
+		ExpectErrKind(t, tr.DecodePacket(frame.AsSlice()), .Protocol, "bad padLen")
+		ExpectErrKind(t, tr.DecodePacketInto(outBuf, scratch, frame.AsSlice()), .Protocol, "bad padLen Into")
+	}
+
+	tr.SetStrictKex(true)
+	let blocked: List[U8] = [
+		SSH_MSG_IGNORE, SSH_MSG_DEBUG, SSH_MSG_UNIMPLEMENTED, SSH_MSG_USERAUTH_REQUEST,
+		SSH_MSG_CHANNEL_OPEN,
+	]
+	for mt in blocked {
+		ExpectErrKind(t, tr.ValidatePreNewKeysMessage(mt), .Protocol, "strict-kex pre-NEWKEYS")
+	}
+	tr.MarkInitialKexDone()
+	MustOk(tr.ValidatePreNewKeysMessage(SSH_MSG_IGNORE))
+}
+
+@Test
+fun TestSFaultAeadTagTamperAndSeqDesync(t: ^testing.Test) {
+	let shortKey: Slice[U8] = [1u8, 2u8, 3u8]
+	let shortIv: Slice[U8] = [4u8, 5u8]
+	ExpectErrKind(t, SshAead.New(.Aes256Gcm, shortKey, shortIv), .CryptoError, "bad AES key/IV")
+	ExpectErrKind(t, SshAead.New(.ChaCha20Poly1305, shortKey, shortIv), .CryptoError, "bad ChaCha key")
+
+	let suites: List[CipherSuite] = [.Aes256Gcm, .ChaCha20Poly1305]
+	let payload: Slice[U8] = [
+		SSH_MSG_CHANNEL_DATA, 0u8, 0u8, 0u8, 1u8, 0u8, 0u8, 0u8, 4u8, b't', b'e', b's', b't',
+	]
+	for suite in suites {
+		let pair = MakeFaultAeadPair(suite)
+		var tx = pair.tx
+		var rx = pair.rx
+		defer {
+			tx.Zeroize()
+			rx.Zeroize()
+		}
+		let wire = MustOk(tx.EncodePacket(payload))
+		let seqBefore = rx.RecvSeq()
+
+		let tagOffsets: List[I64] = [wire.Len() - 16, wire.Len() - 1]
+		for off in tagOffsets {
+			let bad = List[U8].WithCapacity(wire.Len())
+			bad.AppendSlice(wire.AsSlice())
+			bad[off] = bad[off] ^ 0x01u8
+			ExpectErrKind(t, rx.DecodePacket(bad.AsSlice()), .CryptoError, "tampered tag")
+			t.Equal(rx.RecvSeq(), seqBefore)
+		}
+
+		let badCt = List[U8].WithCapacity(wire.Len())
+		badCt.AppendSlice(wire.AsSlice())
+		badCt[6] = badCt[6] ^ 0x80u8
+		let outBuf: List[U8] = []
+		let scratch: List[U8] = []
+		ExpectErrKind(t, rx.DecodePacketInto(outBuf, scratch, badCt.AsSlice()), .CryptoError, "tampered ct")
+		t.Equal(rx.RecvSeq(), seqBefore)
+
+		// Recovery: genuine packet at seqBefore still decrypts cleanly.
+		let recovered = MustOk(rx.DecodePacket(wire.AsSlice()))
+		t.Assert(crypto.ConstantTimeEq(recovered.AsSlice(), payload))
+		t.Equal(rx.RecvSeq(), seqBefore + 1u64)
+
+		// Sequence-number desync: drop packet #1, feed packet #2 to rx expecting #1.
+		_ = MustOk(tx.EncodePacket(payload))
+		let pkt2 = MustOk(tx.EncodePacket(payload))
+		match rx.DecodePacket(pkt2.AsSlice()) {
+			.Ok(_) => t.Fail("desynced sequence number must fail")
+			.Err(e) => t.Assert(e.kind == .CryptoError || e.kind == .LimitExceeded || e.kind == .Protocol)
+		}
+
+		// 32-bit sequence wraparound (0xFFFFFFFF -> 0).
+		let wp = MakeFaultAeadPair(suite)
+		var wtx = wp.tx
+		var wrx = wp.rx
+		defer {
+			wtx.Zeroize()
+			wrx.Zeroize()
+		}
+		wtx.SetSendSeqForTest(0xFFFFFFFFu64)
+		wrx.SetRecvSeqForTest(0xFFFFFFFFu64)
+		let w0 = MustOk(wtx.EncodePacket(payload))
+		t.Equal(wtx.SendSeq(), 0u64)
+		t.Assert(crypto.ConstantTimeEq(MustOk(wrx.DecodePacket(w0.AsSlice())).AsSlice(), payload))
+		t.Equal(wrx.RecvSeq(), 0u64)
+		let w1 = MustOk(wtx.EncodePacket(payload))
+		t.Assert(crypto.ConstantTimeEq(MustOk(wrx.DecodePacket(w1.AsSlice())).AsSlice(), payload))
+	}
+}
+
+@Test
+fun TestSFaultAuthAndKeySignatureRejection(t: ^testing.Test) {
+	let badUsers: List[String] = [
+		"", "bad\0user", "bad\nuser", "bad\ruser", RepeatByteStr(b'a', 257),
+	]
+	for u in badUsers {
+		ExpectErrKind(t, ValidateUsername(u), .InvalidInput, "bad username")
+	}
+	let wrongSvc: Slice[U8] = [SSH_MSG_SERVICE_REQUEST, 0u8, 0u8, 0u8, 1u8, b'x']
+	ExpectErrKind(t, DecodeServiceAccept(wrongSvc), .Protocol, "wrong svc accept")
+
+	let badMethod: List[U8] = [SSH_MSG_USERAUTH_REQUEST]
+	AppendSshString(badMethod, "ops")
+	AppendSshString(badMethod, "ssh-connection")
+	AppendSshString(badMethod, "hostbased")
+	ExpectErrKind(t, DecodeUserAuthRequest(badMethod.AsSlice()), .AuthFailed, "unsupported auth method")
+
+	let pwChange: List[U8] = [SSH_MSG_USERAUTH_REQUEST]
+	AppendSshString(pwChange, "ops")
+	AppendSshString(pwChange, "ssh-connection")
+	AppendSshString(pwChange, "password")
+	pwChange.Push(1u8)
+	AppendSshString(pwChange, "secret")
+	ExpectErrKind(t, DecodeUserAuthRequest(pwChange.AsSlice()), .AuthFailed, "password change")
+
+	// Ed25519 userauth signature rejects tampered signature & wrong sessionId.
+	let sid = FaultSeed(0x10u8)
+	let authWire = MustOk(EncodeUserAuthEd25519(sid, "ops", FaultSeed(0x20u8)))
+	let decAuth = MustOk(DecodeUserAuthRequest(authWire.AsSlice()))
+	let pubKey = MustOk(ParseEd25519PublicKeyBlob(decAuth.pubKeyBlob.AsSlice()))
+	let rawSig = MustOk(ParseEd25519SignatureBlob(decAuth.sigBlob.AsSlice()))
+	let signGood = BuildPublicKeySignPayload(sid, decAuth.username, decAuth.pubKeyBlob.AsSlice())
+	let signBadSid = BuildPublicKeySignPayload(FaultSeed(0x11u8), decAuth.username, decAuth.pubKeyBlob.AsSlice())
+	t.Assert(crypto.Ed25519Verify(pubKey, signGood.AsSlice(), rawSig))
+	t.Assert(!crypto.Ed25519Verify(pubKey, signBadSid.AsSlice(), rawSig))
+	var badSig = rawSig
+	badSig[0] = badSig[0] ^ 0x01u8
+	t.Assert(!crypto.Ed25519Verify(pubKey, signGood.AsSlice(), badSig))
+
+	// Small-order Ed25519 key & wrong key alg rejected.
+	let smallPt: Array[U8, 32] = [
+		0x01u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+		0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0x80u8,
+	]
+	ExpectErrKind(t, ParseEd25519PublicKeyBlob(EncodeEd25519HostKeyBlob(smallPt).AsSlice()), .KexFailed, "small-order")
+	let rsaBlob: List[U8] = []
+	AppendSshString(rsaBlob, "ssh-rsa")
+	AppendSshBytes(rsaBlob, smallPt.AsSlice())
+	ExpectErrKind(t, ParseEd25519PublicKeyBlob(rsaBlob.AsSlice()), .KexFailed, "wrong host key alg")
+
+	// KnownHosts Fail-Closed: unknown, mismatch, and @revoked marker.
+	let hostSeed = FaultSeed(0x30u8)
+	let hostPub = crypto.Ed25519PublicKey(hostSeed)
+	let altPub = crypto.Ed25519PublicKey(FaultSeed(0x31u8))
+	var kh = KnownHosts.Empty()
+	kh.AddEd25519("srv.local", 22u16, hostPub)
+	ExpectErrKind(
+		t,
+		kh.Verify("unknown.local", 22u16, "ssh-ed25519", EncodeEd25519HostKeyBlob(hostPub).AsSlice()),
+		.HostKeyUnknown,
+		"unknown",
+	)
+	ExpectErrKind(
+		t,
+		kh.Verify("srv.local", 22u16, "ssh-ed25519", EncodeEd25519HostKeyBlob(altPub).AsSlice()),
+		.HostKeyMismatch,
+		"mismatch",
+	)
+	ExpectErrKind(t, KnownHosts.Parse("@revoked srv.local ssh-ed25519 AAAA\n"), .InvalidInput, "@revoked")
+
+	// Hybrid PQ KEX rejects tampered host signature & tampered S_REPLY ciphertext.
+	let ciphers: List[CipherSuite] = [.Aes256Gcm]
+	let cKex = EncodeKexInit(MustOk(BuildClientKexInit(ciphers.AsSlice())))
+	let sKex = EncodeKexInit(MustOk(BuildServerKexInit(ciphers.AsSlice(), true)))
+	let algs = MustOk(NegotiateKex(MustOk(DecodeKexInit(cKex.AsSlice())), MustOk(DecodeKexInit(sKex.AsSlice()))))
+	var eph = MustOk(EphemeralMlKem768X25519.Generate())
+	defer {
+		eph.Zeroize()
+	}
+	var srvRes = MustOk(CompleteServerHybridKex(
+		hostSeed,
+		algs,
+		DEFAULT_CLIENT_BANNER,
+		"SSH-2.0-Fault",
+		cKex.AsSlice(),
+		sKex.AsSlice(),
+		eph.ClientInitBytes(),
+		.None,
+	))
+	defer {
+		srvRes.Zeroize()
+	}
+	let rep = MustOk(DecodeKexHybridReply(srvRes.replyPacket.AsSlice()))
+	let badSigBlob = List[U8].WithCapacity(rep.signatureBlob.Len())
+	badSigBlob.AppendSlice(rep.signatureBlob.AsSlice())
+	badSigBlob[badSigBlob.Len() - 1] = badSigBlob[badSigBlob.Len() - 1] ^ 0xFFu8
+	let repBadSig = KexHybridReply{
+		hostKeyBlob: rep.hostKeyBlob
+		serverReply: rep.serverReply
+		signatureBlob: badSigBlob
+	}
+	ExpectErrKind(
+		t,
+		CompleteClientHybridKex(
+			"srv.local",
+			22u16,
+			kh,
+			algs,
+			DEFAULT_CLIENT_BANNER,
+			"SSH-2.0-Fault",
+			cKex.AsSlice(),
+			sKex.AsSlice(),
+			eph,
+			repBadSig,
+			.None,
+		),
+		.KexFailed,
+		"tampered PQ sig",
+	)
+	let badCt = List[U8].WithCapacity(rep.serverReply.Len())
+	badCt.AppendSlice(rep.serverReply.AsSlice())
+	badCt[42] = badCt[42] ^ 0x04u8
+	let repBadCt = KexHybridReply{
+		hostKeyBlob: rep.hostKeyBlob
+		serverReply: badCt
+		signatureBlob: rep.signatureBlob
+	}
+	ExpectErrKind(
+		t,
+		CompleteClientHybridKex(
+			"srv.local",
+			22u16,
+			kh,
+			algs,
+			DEFAULT_CLIENT_BANNER,
+			"SSH-2.0-Fault",
+			cKex.AsSlice(),
+			sKex.AsSlice(),
+			eph,
+			repBadCt,
+			.None,
+		),
+		.KexFailed,
+		"tampered PQ S_REPLY",
+	)
+}
+
+@Test
+fun TestSFaultChannelLimitsAndSftpBoundaries(t: ^testing.Test) {
+	let truncOpen: Slice[U8] = [SSH_MSG_CHANNEL_OPEN, 0u8, 0u8, 0u8, 7u8, b's', b'e']
+	ExpectErrKind(t, DecodeChannelOpen(truncOpen), .Protocol, "truncated CHANNEL_OPEN")
+	let badPortTcpip: List[U8] = [SSH_MSG_CHANNEL_OPEN]
+	AppendSshString(badPortTcpip, "direct-tcpip")
+	AppendU32BE(badPortTcpip, 0u32)
+	AppendU32BE(badPortTcpip, 65536u32)
+	AppendU32BE(badPortTcpip, 32768u32)
+	AppendSshString(badPortTcpip, "127.0.0.1")
+	AppendU32BE(badPortTcpip, 70000u32)
+	AppendSshString(badPortTcpip, "127.0.0.1")
+	AppendU32BE(badPortTcpip, 1234u32)
+	ExpectErrKind(t, DecodeDirectTcpipOpenFull(badPortTcpip.AsSlice()), .Protocol, "direct-tcpip port>65535")
+
+	let ssrfHosts: List[String] = [
+		"169.254.169.254", "100.100.100.200", "fd00:ec2::254", "fe80::1", "::ffff:169.254.169.254",
+		"metadata.google.internal", "2852039166", "0xa9fea9fe", "0177.0.0.1",
+	]
+	for h in ssrfHosts {
+		ExpectErrKind(t, ValidateForwardTarget(h, 80u16, false), .InvalidInput, "ssrf " + h)
+	}
+
+	let pool = MuxPool.New(MuxPoolConfig{ maxIdlePerHost: 1; maxActiveTotal: 2 })
+	_ = MustOk(pool.AcquireSlot("h1"))
+	_ = MustOk(pool.AcquireSlot("h2"))
+	ExpectErrKind(t, pool.AcquireSlot("h3"), .LimitExceeded, "mux_pool cap")
+	_ = pool.CloseAll()
+	ExpectErrKind(t, pool.AcquireSlot("h1"), .Closed, "mux_pool closed")
+
+	let badSftpLens: List[U32] = [0u32, (MAX_SFTP_PACKET_BYTES + 1) as U32, 0xFFFFFFFFu32]
+	for sl in badSftpLens {
+		let b: List[U8] = []
+		AppendU32BE(b, sl)
+		ExpectErrKind(t, TryDecodeSftpFrame(b.AsSlice()), .LimitExceeded, "sftp bad len")
+		ExpectErrKind(t, TryDecodeSftpFrameSpan(b.AsSlice()), .LimitExceeded, "sftp span bad len")
+	}
+	let badPaths: List[String] = ["", "/srv/ok\0evil", RepeatByteStr(b'p', 4097)]
+	for bp in badPaths {
+		ExpectErrKind(t, EncodeSftpOpen(1u32, bp, SSH_FXF_READ, SftpAttrs{}), .InvalidInput, "bad sftp path")
+	}
+	let hugeHandle = RepeatByteStr(b'h', MAX_SFTP_PACKET_BYTES)
+	ExpectErrKind(t, EncodeSftpRead(1u32, hugeHandle.Bytes(), 0u64, 64u32), .LimitExceeded, "huge sftp handle")
+
+	let badName: List[U8] = [SSH_FXP_NAME]
+	AppendU32BE(badName, 7u32)
+	AppendU32BE(badName, 4097u32)
+	ExpectErrKind(t, DecodeSftpNameEntries(badName.AsSlice(), 8u32), .SftpError, "sftp reqId mismatch")
+	ExpectErrKind(t, DecodeSftpNameEntries(badName.AsSlice(), 7u32), .LimitExceeded, "sftp name count>4096")
+
+	let badExtAttrs: List[U8] = []
+	AppendU32BE(badExtAttrs, SSH_FILEXFER_ATTR_EXTENDED)
+	AppendU32BE(badExtAttrs, 65u32)
+	var ar = WireReader.New(badExtAttrs.AsSlice())
+	ExpectErrKind(t, SftpAttrs.Decode(var ar), .LimitExceeded, "sftp ext attrs>64")
+}
+
+fun RecvOrFail(var conn: MockConn) -> List[U8] ! SshError {
+	match conn.RecvPacket() {
+		.Some(p) => .Ok(p)
+		.None => .Err(SshError.New(.Closed, "eof"))
+	}
+}
+
+fun RunLoopbackFaultMock(listener: net.TcpListener, hostSeed: Array[U8, 32], mode: I64) -> Unit ! SshError {
+	let stream = match listener.Accept() {
+		.Ok(s) => s
+		.Err(_) => return .Err(SshError.New(.Io, "accept"))
+	}
+	var conn = MockConn.New(stream)
+	defer {
+		conn.transport.Zeroize()
+		conn.stream.Close()
+	}
+	let srvBanner = "SSH-2.0-LinFaultMock_0.3"
+	_ = conn.WriteAll((srvBanner + "\r\n").Bytes())
+	let cliBanner = match conn.ReadBanner() {
+		.Some(b) => b
+		.None => return .Err(SshError.New(.Closed, "banner"))
+	}
+	let ciphers: List[CipherSuite] = [.Aes256Gcm]
+	let srvKex = try BuildServerKexInit(ciphers.AsSlice(), true)
+	let srvKexRaw = EncodeKexInit(srvKex)
+	_ = conn.SendPacket(srvKexRaw.AsSlice())
+	let cliKexRaw = try RecvOrFail(var conn)
+	let cliKex = try DecodeKexInit(cliKexRaw.AsSlice())
+	conn.transport.SetStrictKex(true)
+	let algs = try NegotiateKex(cliKex, srvKex)
+	let cInit = try DecodeKexHybridInit((try RecvOrFail(var conn)).AsSlice())
+	let res = try CompleteServerHybridKex(
+		hostSeed,
+		algs,
+		cliBanner,
+		srvBanner,
+		cliKexRaw.AsSlice(),
+		srvKexRaw.AsSlice(),
+		cInit.AsSlice(),
+		.None,
+	)
+	_ = conn.SendPacket(res.replyPacket.AsSlice())
+	let nk: Slice[U8] = [SSH_MSG_NEWKEYS]
+	_ = conn.SendPacket(nk)
+	_ = try RecvOrFail(var conn)
+	conn.transport.ActivateRecvCipher(res.keys.c2s)
+	conn.transport.ActivateSendCipher(res.keys.s2c)
+	_ = try RecvOrFail(var conn)
+	_ = conn.SendPacket(EncodeServiceAccept("ssh-userauth").AsSlice())
+	_ = try RecvOrFail(var conn)
+	if mode == 1 {
+		let fail: List[U8] = [SSH_MSG_USERAUTH_FAILURE]
+		AppendNameList(fail, ["publickey"])
+		fail.Push(0u8)
+		_ = conn.SendPacket(fail.AsSlice())
+		return .Ok(.())
+	}
+	let okAuth: Slice[U8] = [SSH_MSG_USERAUTH_SUCCESS]
+	_ = conn.SendPacket(okAuth)
+	let openMsg = try DecodeChannelOpen((try RecvOrFail(var conn)).AsSlice())
+	if mode == 2 {
+		_ = conn.SendPacket(EncodeChannelOpenConfirmation(999u32, 1u32, 1048576u32, 32768u32).AsSlice())
+		return .Ok(.())
+	}
+	_ = conn.SendPacket(EncodeChannelOpenConfirmation(openMsg.senderChannel, 1u32, 1048576u32, 32768u32).AsSlice())
+	_ = try RecvOrFail(var conn)
+	if mode == 3 {
+		_ = conn.SendPacket(EncodeChannelEof(openMsg.senderChannel).AsSlice())
+		_ = conn.SendPacket(EncodeChannelClose(openMsg.senderChannel).AsSlice())
+		return .Ok(.())
+	}
+	_ = conn.SendPacket(EncodeChannelSuccess(openMsg.senderChannel).AsSlice())
+	_ = try RecvOrFail(var conn)
+	_ = conn.SendPacket(EncodeChannelData(openMsg.senderChannel, EncodeSftpVersion(SFTP_VERSION_3).AsSlice()).AsSlice())
+	_ = try RecvOrFail(var conn)
+	if mode == 4 {
+		let st = try EncodeSftpStatus(1u32, SSH_FX_PERMISSION_DENIED, "path traversal denied")
+		_ = conn.SendPacket(EncodeChannelData(openMsg.senderChannel, st.AsSlice()).AsSlice())
+		_ = try RecvOrFail(var conn)
+		let hBad: Slice[U8] = [b'b', b'a', b'd']
+		let hb = try EncodeSftpHandle(999u32, hBad)
+		_ = conn.SendPacket(EncodeChannelData(openMsg.senderChannel, hb.AsSlice()).AsSlice())
+		return .Ok(.())
+	}
+	let h0: Slice[U8] = [b'h', b'0']
+	let hb = try EncodeSftpHandle(1u32, h0)
+	_ = conn.SendPacket(EncodeChannelData(openMsg.senderChannel, hb.AsSlice()).AsSlice())
+	_ = try RecvOrFail(var conn)
+	_ = conn.SendPacket(EncodeChannelClose(openMsg.senderChannel).AsSlice())
+	.Ok(.())
+}
+
+@Test
+fun TestSFaultLoopbackAuthChannelAndSftpFaults(t: ^testing.Test) {
+	let hostSeed = FaultSeed(0x66u8)
+	let hostPub = crypto.Ed25519PublicKey(hostSeed)
+	let modes: List[I64] = [1, 2, 3, 4, 5]
+	for mode in modes {
+		let listener = match net.TcpListener.Listen(net.SocketAddr.New(net.IpAddr.LocalhostV4(), 0u16)) {
+			.Ok(l) => l
+			.Err(e) => panic ("fault mock listen failed: " + e.ToString())
+		}
+		let port = listener.Port()
+		let srvTask = spawn {
+			_ = RunLoopbackFaultMock(listener, hostSeed, mode)
+			var l = listener
+			l.Close()
+		}
+		var kh = KnownHosts.Empty()
+		kh.AddEd25519("127.0.0.1", port, hostPub)
+		let cfg = SshClientConfig{
+			host: "127.0.0.1"
+			port: port
+			username: "ops"
+			auth: .Password("pw")
+			knownHosts: kh
+			preferredCiphers: [.Aes256Gcm]
+			ioTimeoutMs: 5000
+		}
+		if mode == 1 {
+			ExpectErrKind(t, SshClient.Connect(cfg), .AuthFailed, "loopback auth fail")
+		} else {
+			var client = MustOk(SshClient.Connect(cfg))
+			if mode == 2 || mode == 3 {
+				ExpectErrKind(t, client.Exec("id"), .ChannelError, "loopback channel fault")
+			} else if mode == 4 {
+				var sftp = MustOk(client.OpenSftp())
+				ExpectErrKind(
+					t,
+					sftp.ReadFile(var client, "../../etc/passwd", 4096),
+					.SftpError,
+					"sftp traversal denied",
+				)
+				ExpectErrKind(t, sftp.ReadFile(var client, "/srv/file.txt", 4096), .SftpError, "sftp bad handle reqId")
+			} else {
+				var sftp = MustOk(client.OpenSftp())
+				ExpectErrKind(t, sftp.ReadFile(var client, "/srv/cut.txt", 4096), .Closed, "sftp abrupt close")
+			}
+			client.Close()
+		}
+		srvTask.Join()
+	}
+}
