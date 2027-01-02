@@ -49,8 +49,8 @@ fun Example(knownHostsText: String, clientEd25519Seed: Array[U8, 32]) -> Unit ! 
 	Println(res.StdoutString())
 
 	var sftp = try client.OpenSftp()
-	try sftp.WriteFile(var client, "/tmp/demo.txt", "hello ssh".Bytes())
-	let data = try sftp.ReadFile(var client, "/tmp/demo.txt", 1048576)
+	try sftp.WriteFile(var client, "/srv/demo.txt", "hello ssh".Bytes())
+	let data = try sftp.ReadFile(var client, "/srv/demo.txt", 1048576)
 	Println(String.FromBytes(data.AsSlice()))
 	sftp.Close(var client)
 	.Ok(.())
